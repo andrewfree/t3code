@@ -513,6 +513,13 @@ export const makeWithSource = Effect.fn("PullRequestWatchReactor.makeWithSource"
 
   const sendOne = (item: HeldWake) =>
     record(item.target, item.next, item.wake, item.endedWatch).pipe(
+      Effect.tapError(() => {
+        // A handoff can reject news on the first successful read after an outage.
+        // Clear only the counter. The next read still owes the original news.
+        if (item.next === null || item.next.hostFailures !== undefined) return Effect.void;
+        const { hostFailures, ...previous } = item.target.watch;
+        return hostFailures === undefined ? Effect.void : record(item.target, previous);
+      }),
       Effect.tap(() => woke(item.target)),
       Effect.tap(() => (item.reason === undefined ? Effect.void : ended(item.target, item.reason))),
       Effect.catchCause((cause) => {

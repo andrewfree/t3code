@@ -495,7 +495,7 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
           detail: "Host unavailable",
         }),
       });
-      let offline = true;
+      let state: "open" | "offline" | "merged" = "open";
       let reads = 0;
       const makeReactor = PullRequestWatchReactor.makeFromSource.pipe(
         Effect.provide(
@@ -505,7 +505,7 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
             layerWatchSource({
               detail: (ref) => {
                 // A move starting during the eighth read makes the orchestrator reject the wake.
-                if (ref.number === 15 && ++reads === 8) {
+                if (state === "offline" && ref.number === 15 && ++reads === 8) {
                   return orchestrator
                     .dispatch({
                       type: "thread.handoff.update",
@@ -522,13 +522,15 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
                     })
                     .pipe(Effect.orDie, Effect.andThen(Effect.fail(outage)));
                 }
-                if (offline) return Effect.fail(outage);
+                if (state === "offline") return Effect.fail(outage);
+                const detail = watchedPullRequestDetail({
+                  projectId,
+                  number: 15,
+                  at: "2026-10-02T12:00:00.000Z",
+                });
+                if (state === "open") return Effect.succeed(detail);
                 return Effect.succeed({
-                  ...watchedPullRequestDetail({
-                    projectId,
-                    number: 15,
-                    at: "2026-10-02T12:00:00.000Z",
-                  }),
+                  ...detail,
                   state: "merged" as const,
                   mergedAt: "2026-10-02T12:00:00.000Z",
                   mergeCommitSha: "3b2f958603a51d8c42c4ede02eee7b8cb310b2d9",
@@ -540,6 +542,9 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
         ),
       );
       const reactor = yield* makeReactor;
+      yield* reactor.sweep;
+      state = "offline";
+      yield* TestClock.adjust("10 minutes");
       for (let i = 0; i < 7; i++) yield* reactor.sweep;
       assert.isEmpty((yield* orchestrator.getThreadRecords(threadId, ["messages"])).messages);
       yield* reactor.sweep;
@@ -561,10 +566,16 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
       const restarted = yield* makeReactor;
       for (let i = 0; i < 8; i++) yield* restarted.sweep;
       assert.isDefined((yield* orchestrator.getThreadShell(threadId))?.pullRequests?.[0]?.watch);
+      assert.lengthOf((yield* orchestrator.getThreadRecords(threadId, ["messages"])).messages, 1);
       yield* TestClock.adjust("2 minutes");
-      offline = false;
+      // The PR has not changed. The successful read alone must re-arm the warning.
+      state = "open";
       yield* restarted.sweep;
+      state = "offline";
       yield* TestClock.adjust("10 minutes");
+      for (let i = 0; i < 8; i++) yield* restarted.sweep;
+      yield* TestClock.adjust("2 minutes");
+      state = "merged";
       yield* restarted.sweep;
 
       assert.isUndefined((yield* orchestrator.getThreadShell(threadId))?.pullRequests?.[0]?.watch);
@@ -573,9 +584,13 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
       );
       assert.deepEqual(
         wakes.map((message) => message.notification?.summary),
-        ["#15: cannot read pull request, still watching", "#15: merged, stopped watching"],
+        [
+          "#15: cannot read pull request, still watching",
+          "#15: cannot read pull request, still watching",
+          "#15: merged, stopped watching",
+        ],
       );
-      assert.include(wakes[1]!.text, "merged into main by juliusmarminge as 3b2f958");
+      assert.include(wakes[2]!.text, "merged into main by juliusmarminge as 3b2f958");
     }),
   );
 
