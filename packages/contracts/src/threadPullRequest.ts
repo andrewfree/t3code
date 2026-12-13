@@ -110,6 +110,8 @@ export const ThreadPullRequestWatch = Schema.Struct({
   mergeQueueRemovalId: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
   /** Consecutive comment-only wakes; limited to prevent bot loops. */
   wakes: NonNegativeInt,
+  /** Retryable host read failures for this watch. A successful detail read clears the outage. */
+  hostFailures: Schema.optional(Schema.Union([PositiveInt, Schema.Literal("warned")])),
   /**
    * What is already on the pull request is recorded, not reported: conflicts on the first read, and
    * checks on the first read that can be trusted to show them (one with a head and a full check read).

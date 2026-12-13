@@ -497,7 +497,7 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
       });
       let offline = true;
       let reads = 0;
-      const reactor = yield* PullRequestWatchReactor.makeFromSource.pipe(
+      const makeReactor = PullRequestWatchReactor.makeFromSource.pipe(
         Effect.provide(
           Layer.mergeAll(
             NodeServices.layer,
@@ -539,6 +539,7 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
           ),
         ),
       );
+      const reactor = yield* makeReactor;
       for (let i = 0; i < 7; i++) yield* reactor.sweep;
       assert.isEmpty((yield* orchestrator.getThreadRecords(threadId, ["messages"])).messages);
       yield* reactor.sweep;
@@ -551,15 +552,20 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
         expected: "departing",
         handoff: null,
       });
-      yield* reactor.sweep;
+      const maintenance = yield* ProjectionReplay.ProjectionReplay;
+      assert.isTrue((yield* maintenance.rebuild).valid);
+      const retry = yield* makeReactor;
+      yield* retry.sweep;
       assert.lengthOf((yield* orchestrator.getThreadRecords(threadId, ["messages"])).messages, 1);
-      yield* reactor.sweep;
+      assert.isTrue((yield* maintenance.rebuild).valid);
+      const restarted = yield* makeReactor;
+      for (let i = 0; i < 8; i++) yield* restarted.sweep;
       assert.isDefined((yield* orchestrator.getThreadShell(threadId))?.pullRequests?.[0]?.watch);
       yield* TestClock.adjust("2 minutes");
       offline = false;
-      yield* reactor.sweep;
+      yield* restarted.sweep;
       yield* TestClock.adjust("10 minutes");
-      yield* reactor.sweep;
+      yield* restarted.sweep;
 
       assert.isUndefined((yield* orchestrator.getThreadShell(threadId))?.pullRequests?.[0]?.watch);
       const wakes = (yield* orchestrator.getThreadRecords(threadId, ["messages"])).messages.filter(
