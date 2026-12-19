@@ -77,13 +77,14 @@ export function makeOutcomeLedgerWorkerProbe<E, R>(
 
         const done = Deferred.makeUnsafe<boolean>();
         inFlight.set(key, done);
-        const exit = yield* Effect.exit(restore(run(ledgerPath, env)));
+        const exit = yield* Effect.exit(restore(Effect.suspend(() => run(ledgerPath, env))));
         inFlight.delete(key);
         const supported = Exit.isSuccess(exit) && exit.value.code === 0;
         if (Exit.isSuccess(exit)) remember(key, supported, yield* Clock.currentTimeMillis);
         Deferred.doneUnsafe(done, Effect.succeed(supported));
-        if (Exit.isFailure(exit) && !Cause.hasFails(exit.cause)) {
-          return yield* Effect.failCause(exit.cause as Cause.Cause<never>);
+        // A defect answers false like any failure; only interruption propagates.
+        if (Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)) {
+          return yield* Effect.interrupt;
         }
         return supported;
       }),
