@@ -7,6 +7,8 @@ import * as TestClock from "effect/testing/TestClock";
 
 import {
   OUTCOME_LEDGER_PROBE_CACHE_LIMIT,
+  OUTCOME_LEDGER_SUPPORTED_TTL_MS,
+  OUTCOME_LEDGER_UNSUPPORTED_TTL_MS,
   makeOutcomeLedgerWorkerProbe,
   type OutcomeLedgerProbeEnv,
 } from "./outcomeLedgerHelperLaunch.ts";
@@ -45,6 +47,17 @@ describe("makeOutcomeLedgerWorkerProbe", () => {
         Effect.fail("ProcessSpawnError"),
         exitCode(0),
       );
+      assert.isFalse(yield* probe(ledger, env("/bin")));
+      assert.isFalse(yield* probe(ledger, env("/bin")));
+      assert.isTrue(yield* probe(ledger, env("/bin")));
+      assert.isTrue(yield* probe(ledger, env("/bin")));
+      assert.equal(calls.length, 3);
+    }),
+  );
+
+  it.effect("answers false for a null exit code without remembering it", () =>
+    Effect.gen(function* () {
+      const { probe, calls } = scriptedProbe(exitCode(null), exitCode(null), exitCode(0));
       assert.isFalse(yield* probe(ledger, env("/bin")));
       assert.isFalse(yield* probe(ledger, env("/bin")));
       assert.isTrue(yield* probe(ledger, env("/bin")));
@@ -94,6 +107,34 @@ describe("makeOutcomeLedgerWorkerProbe", () => {
       assert.equal(calls.length, 1);
       yield* TestClock.adjust("1 minute");
       assert.isFalse(yield* probe(ledger, env("/bin")));
+      assert.isTrue(yield* probe(ledger, env("/bin")));
+      assert.equal(calls.length, 3);
+    }),
+  );
+
+  it.effect("expires cached answers by monotonic time even if the wall clock jumps backward", () =>
+    Effect.gen(function* () {
+      const { probe, calls } = scriptedProbe(exitCode(0), exitCode(2), exitCode(0));
+
+      yield* TestClock.setTime(10 * 60_000);
+      assert.isTrue(yield* probe(ledger, env("/bin")));
+      assert.equal(calls.length, 1);
+
+      yield* TestClock.setTime(0);
+      yield* TestClock.adjust(OUTCOME_LEDGER_SUPPORTED_TTL_MS - 1);
+      assert.isTrue(yield* probe(ledger, env("/bin")));
+      assert.equal(calls.length, 1);
+
+      yield* TestClock.adjust(1);
+      assert.isFalse(yield* probe(ledger, env("/bin")));
+      assert.equal(calls.length, 2);
+
+      yield* TestClock.setTime(0);
+      yield* TestClock.adjust(OUTCOME_LEDGER_UNSUPPORTED_TTL_MS - 1);
+      assert.isFalse(yield* probe(ledger, env("/bin")));
+      assert.equal(calls.length, 2);
+
+      yield* TestClock.adjust(1);
       assert.isTrue(yield* probe(ledger, env("/bin")));
       assert.equal(calls.length, 3);
     }),
@@ -157,6 +198,37 @@ describe("makeOutcomeLedgerWorkerProbe", () => {
       assert.isFalse(yield* probe(ledger, env("/broken")));
       assert.isTrue(yield* probe(ledger, env("/good")));
       assert.deepEqual(calls, ["/broken", "/good"]);
+    }),
+  );
+
+  it.effect("distinguishes absent, deleted, and empty PATH in the cache key", () =>
+    Effect.gen(function* () {
+      const calls: Array<OutcomeLedgerProbeEnv> = [];
+      const probe = makeOutcomeLedgerWorkerProbe((_ledgerPath, probeEnv) => {
+        calls.push(probeEnv);
+        if (probeEnv === undefined || !("PATH" in probeEnv)) return exitCode(0);
+        if (probeEnv.PATH === undefined) return exitCode(2);
+        if (probeEnv.PATH === "") return exitCode(127);
+        if (probeEnv.PATH === "absent") return exitCode(2);
+        return exitCode(0);
+      });
+
+      assert.isFalse(yield* probe(ledger, { PATH: "" }));
+      assert.isTrue(yield* probe(ledger, undefined));
+      assert.isTrue(yield* probe(ledger, {}));
+      assert.isFalse(yield* probe(ledger, { PATH: undefined }));
+      assert.isFalse(yield* probe(ledger, { PATH: "" }));
+      assert.isFalse(yield* probe(ledger, { PATH: undefined }));
+      assert.isFalse(yield* probe(ledger, { PATH: "absent" }));
+      assert.isTrue(yield* probe(ledger, { PATH: "deleted" }));
+
+      assert.deepEqual(calls, [
+        { PATH: "" },
+        undefined,
+        { PATH: undefined },
+        { PATH: "absent" },
+        { PATH: "deleted" },
+      ]);
     }),
   );
 

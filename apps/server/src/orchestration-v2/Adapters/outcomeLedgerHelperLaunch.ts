@@ -24,6 +24,11 @@ export const OUTCOME_LEDGER_PROBE_CACHE_LIMIT = 64;
 export const OUTCOME_LEDGER_SUPPORTED_TTL_MS = 5 * 60_000;
 export const OUTCOME_LEDGER_UNSUPPORTED_TTL_MS = 60_000;
 
+const NANOS_PER_MS = 1_000_000n;
+const OUTCOME_LEDGER_SUPPORTED_TTL_NANOS = BigInt(OUTCOME_LEDGER_SUPPORTED_TTL_MS) * NANOS_PER_MS;
+const OUTCOME_LEDGER_UNSUPPORTED_TTL_NANOS =
+  BigInt(OUTCOME_LEDGER_UNSUPPORTED_TTL_MS) * NANOS_PER_MS;
+
 export interface CliLaunch {
   readonly command: string;
   readonly args: ReadonlyArray<string>;
@@ -36,10 +41,17 @@ export const isOutcomeLedgerHelperThread = (threadId: ThreadId): boolean =>
 /** The probe's environment. Only `PATH` affects how the ledger's shebang resolves. */
 export type OutcomeLedgerProbeEnv = Readonly<Record<string, string | undefined>> | undefined;
 
+const pathCacheKey = (env: OutcomeLedgerProbeEnv): string => {
+  if (env === undefined || !("PATH" in env)) return "absent";
+  if (env.PATH === undefined) return "deleted";
+  return `set:${env.PATH}`;
+};
+
 /**
  * Whether the ledger at a path, probed with a given `PATH`, has `worker`; an older ledger exits 2 on it.
- * Only finished probes are remembered, each for its TTL; spawn failures and timeouts answer false for
- * that launch alone. Concurrent callers for one key share a single probe.
+ * Only probes that exit with a numeric code are remembered, each for its monotonic TTL; spawn failures,
+ * timeouts, and null exit codes answer false for that launch alone. Concurrent callers for one key share
+ * a single probe.
  */
 export function makeOutcomeLedgerWorkerProbe<E, R>(
   run: (
@@ -47,15 +59,19 @@ export function makeOutcomeLedgerWorkerProbe<E, R>(
     env: OutcomeLedgerProbeEnv,
   ) => Effect.Effect<{ readonly code: number | null }, E, R>,
 ): (ledgerPath: string, env: OutcomeLedgerProbeEnv) => Effect.Effect<boolean, never, R> {
-  const answers = new Map<string, { readonly supported: boolean; readonly expiresAt: number }>();
+  const answers = new Map<
+    string,
+    { readonly supported: boolean; readonly expiresAtNanos: bigint }
+  >();
   const inFlight = new Map<string, Deferred.Deferred<boolean>>();
 
-  const remember = (key: string, supported: boolean, now: number) => {
+  const remember = (key: string, supported: boolean, nowNanos: bigint) => {
     answers.delete(key);
     answers.set(key, {
       supported,
-      expiresAt:
-        now + (supported ? OUTCOME_LEDGER_SUPPORTED_TTL_MS : OUTCOME_LEDGER_UNSUPPORTED_TTL_MS),
+      expiresAtNanos:
+        nowNanos +
+        (supported ? OUTCOME_LEDGER_SUPPORTED_TTL_NANOS : OUTCOME_LEDGER_UNSUPPORTED_TTL_NANOS),
     });
     for (const oldest of answers.keys()) {
       if (answers.size <= OUTCOME_LEDGER_PROBE_CACHE_LIMIT) break;
@@ -66,10 +82,10 @@ export function makeOutcomeLedgerWorkerProbe<E, R>(
   return (ledgerPath, env) =>
     Effect.uninterruptibleMask((restore) =>
       Effect.gen(function* () {
-        const key = `${ledgerPath}\0${env?.PATH ?? ""}`;
+        const key = `${ledgerPath}\0${pathCacheKey(env)}`;
         const answer = answers.get(key);
         if (answer !== undefined) {
-          if (answer.expiresAt > (yield* Clock.currentTimeMillis)) return answer.supported;
+          if (answer.expiresAtNanos > (yield* Clock.monotonicTimeNanos)) return answer.supported;
           answers.delete(key);
         }
         const pending = inFlight.get(key);
@@ -80,7 +96,9 @@ export function makeOutcomeLedgerWorkerProbe<E, R>(
         const exit = yield* Effect.exit(restore(Effect.suspend(() => run(ledgerPath, env))));
         inFlight.delete(key);
         const supported = Exit.isSuccess(exit) && exit.value.code === 0;
-        if (Exit.isSuccess(exit)) remember(key, supported, yield* Clock.currentTimeMillis);
+        if (Exit.isSuccess(exit) && exit.value.code !== null) {
+          remember(key, supported, yield* Clock.monotonicTimeNanos);
+        }
         Deferred.doneUnsafe(done, Effect.succeed(supported));
         // A defect answers false like any failure; only interruption propagates.
         if (Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)) {
