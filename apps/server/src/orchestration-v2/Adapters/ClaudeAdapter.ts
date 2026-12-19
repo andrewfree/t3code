@@ -9,6 +9,13 @@ import { makeProviderTextDeltaCoalescer } from "./ProviderTextDeltaCoalescer.ts"
 import { offerablePromptSuggestion } from "@t3tools/provider-core/server/promptSuggestion";
 import { claudeTaskOutputRoot, tailClaudeTaskOutput } from "./ClaudeTaskOutputTail.ts";
 import {
+  OUTCOME_LEDGER_COMMAND,
+  OUTCOME_LEDGER_PROBE_TIMEOUT,
+  isOutcomeLedgerHelperThread,
+  makeOutcomeLedgerWorkerProbe,
+  outcomeLedgerHelperLaunch,
+} from "./outcomeLedgerHelperLaunch.ts";
+import {
   commandDescription,
   dynamicToolTitle,
   formatReadToolLabel,
@@ -109,6 +116,7 @@ import * as LaunchedChild from "../../process/launchedChild.ts";
 import * as ProviderProcesses from "../../process/providerProcesses.ts";
 import * as SpawnWorker from "../../process/SpawnWorker.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { resolveCommandPath } from "@t3tools/shared/shell";
 import { applyClaudePromptEffortPrefix } from "@t3tools/shared/model";
 import { quoteGitPatchPath } from "@t3tools/shared/gitPatchPath";
 import { compareSemverVersions } from "@t3tools/shared/semver";
@@ -1648,6 +1656,13 @@ export const makeClaudeQueryRunner = (
     const hostEnvironment = yield* HostProcess.Environment;
     const portDiscovery = yield* PortScanner.PortDiscovery;
     const processRunner = yield* ProcessRunner.make();
+    const ledgerSupportsWorker = makeOutcomeLedgerWorkerProbe((ledgerPath) =>
+      processRunner.run({
+        command: ledgerPath,
+        args: ["worker", "--help"],
+        timeout: OUTCOME_LEDGER_PROBE_TIMEOUT,
+      }),
+    );
     const psProcessTable = processRunner
       .run({
         command: "ps",
@@ -1839,13 +1854,31 @@ export const makeClaudeQueryRunner = (
               threadId: input.untracked ? undefined : input.threadId,
               env: queryOptions.env,
             });
+      // A delegated child runs under the ledger's worker launcher, which marks its session a helper.
+      const ledgerCandidate =
+        launch !== undefined && platform !== "win32" && isOutcomeLedgerHelperThread(input.threadId)
+          ? yield* resolveCommandPath(OUTCOME_LEDGER_COMMAND, { env: queryOptions.env }).pipe(
+              Effect.provideService(FileSystem.FileSystem, fileSystem),
+              Effect.provideService(Path.Path, path),
+              Effect.provideService(HostProcess.Platform, platform),
+              Effect.provideService(HostProcess.Environment, hostEnvironment),
+            )
+          : null;
+      const ledgerPath =
+        ledgerCandidate !== null && (yield* ledgerSupportsWorker(ledgerCandidate))
+          ? ledgerCandidate
+          : null;
+      const cli =
+        launch === undefined
+          ? undefined
+          : outcomeLedgerHelperLaunch({ threadId: input.threadId, ledgerPath, launch });
       const options =
-        launch === undefined || launch.args.length === 0
+        cli === undefined || cli.args.length === 0
           ? queryOptions
           : {
               ...queryOptions,
-              pathToClaudeCodeExecutable: launch.command,
-              executableArgs: [...launch.args, ...(queryOptions.executableArgs ?? [])],
+              pathToClaudeCodeExecutable: cli.command,
+              executableArgs: [...cli.args, ...(queryOptions.executableArgs ?? [])],
             };
       const unit = launch?.unit;
       const stopScope = unit === undefined ? undefined : () => void runFork(agentScope.stop(unit));
