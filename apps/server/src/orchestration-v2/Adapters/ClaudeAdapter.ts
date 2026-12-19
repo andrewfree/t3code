@@ -1656,11 +1656,12 @@ export const makeClaudeQueryRunner = (
     const hostEnvironment = yield* HostProcess.Environment;
     const portDiscovery = yield* PortScanner.PortDiscovery;
     const processRunner = yield* ProcessRunner.make();
-    const ledgerSupportsWorker = makeOutcomeLedgerWorkerProbe((ledgerPath) =>
+    const ledgerSupportsWorker = makeOutcomeLedgerWorkerProbe((ledgerPath, env) =>
       processRunner.run({
         command: ledgerPath,
         args: ["worker", "--help"],
         timeout: OUTCOME_LEDGER_PROBE_TIMEOUT,
+        env,
       }),
     );
     const psProcessTable = processRunner
@@ -1865,7 +1866,7 @@ export const makeClaudeQueryRunner = (
             )
           : null;
       const ledgerPath =
-        ledgerCandidate !== null && (yield* ledgerSupportsWorker(ledgerCandidate))
+        ledgerCandidate !== null && (yield* ledgerSupportsWorker(ledgerCandidate, queryOptions.env))
           ? ledgerCandidate
           : null;
       const cli =

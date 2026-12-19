@@ -933,10 +933,13 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")(
       commandId: CommandId.make("command-helper-ledger"),
     });
     const claude = "/opt/claude/bin/claude";
+    const threadPathInterpreter = "t3-ledger-thread-path-sh";
     // A current ledger accepts `worker --help`; one from before the worker subcommand exits 2.
     const ledgerScripts = {
       worker: '#!/bin/sh\n[ "$1" = worker ] && [ "$2" = --help ] && exit 0\nexit 2\n',
       legacy: "#!/bin/sh\nexit 2\n",
+      // Its interpreter lives only on the thread's PATH, so the probe must run with that PATH.
+      threadPathShebang: `#!/usr/bin/env ${threadPathInterpreter}\n[ "$1" = worker ] && [ "$2" = --help ] && exit 0\nexit 2\n`,
     } as const;
 
     const launchedCli = (input: {
@@ -957,6 +960,11 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")(
         if (input.ledger !== "absent") {
           NodeFS.writeFileSync(ledger, ledgerScripts[input.ledger], { mode: 0o755 });
         }
+        NodeFS.writeFileSync(
+          NodePath.join(binDir, threadPathInterpreter),
+          '#!/bin/sh\nexec /bin/sh "$@"\n',
+          { mode: 0o755 },
+        );
         let options: ClaudeSdk.Options | undefined;
         const query: NonNullable<ClaudeAgentSdkBindings["query"]> = (params) => {
           options = params.options;
@@ -1008,6 +1016,14 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")(
     it.effect("starts a delegated child's CLI under a ledger that supports worker", () =>
       Effect.gen(function* () {
         const cli = yield* launchedCli({ threadId: delegatedThread, ledger: "worker" });
+        assert.equal(cli.command, cli.ledger);
+        assert.deepEqual(cli.args, ["worker", "--", claude]);
+      }),
+    );
+
+    it.effect("probes the ledger with the thread's PATH, not the server's", () =>
+      Effect.gen(function* () {
+        const cli = yield* launchedCli({ threadId: delegatedThread, ledger: "threadPathShebang" });
         assert.equal(cli.command, cli.ledger);
         assert.deepEqual(cli.args, ["worker", "--", claude]);
       }),

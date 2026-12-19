@@ -22,22 +22,30 @@ export interface CliLaunch {
 export const isOutcomeLedgerHelperThread = (threadId: ThreadId): boolean =>
   IdAllocator.isDelegatedTaskThread(threadId);
 
+/** The probe's environment. Only `PATH` affects how the ledger's shebang resolves. */
+export type OutcomeLedgerProbeEnv = Readonly<Record<string, string | undefined>> | undefined;
+
 /**
- * Remembers, per resolved ledger path, whether that ledger has the `worker` subcommand. A ledger
- * from before it exits 2 on `worker`, so a child wrapped by it would never start. Any probe failure,
- * timeout, or non-zero exit counts as unsupported.
+ * Remembers, per resolved ledger path and probe `PATH`, whether that ledger has the `worker`
+ * subcommand. A ledger from before it exits 2 on `worker`, so a child wrapped by it would never
+ * start. Keying on `PATH` keeps one thread's broken `PATH` from disabling another thread's working
+ * one. Any probe failure, timeout, or non-zero exit counts as unsupported.
  */
 export function makeOutcomeLedgerWorkerProbe<E, R>(
-  run: (ledgerPath: string) => Effect.Effect<{ readonly code: number | null }, E, R>,
-): (ledgerPath: string) => Effect.Effect<boolean, never, R> {
+  run: (
+    ledgerPath: string,
+    env: OutcomeLedgerProbeEnv,
+  ) => Effect.Effect<{ readonly code: number | null }, E, R>,
+): (ledgerPath: string, env: OutcomeLedgerProbeEnv) => Effect.Effect<boolean, never, R> {
   const supported = new Map<string, boolean>();
-  return (ledgerPath) => {
-    const known = supported.get(ledgerPath);
+  return (ledgerPath, env) => {
+    const key = `${ledgerPath}\0${env?.PATH ?? ""}`;
+    const known = supported.get(key);
     if (known !== undefined) return Effect.succeed(known);
-    return run(ledgerPath).pipe(
+    return run(ledgerPath, env).pipe(
       Effect.map((result) => result.code === 0),
       Effect.orElseSucceed(() => false),
-      Effect.tap((ok) => Effect.sync(() => supported.set(ledgerPath, ok))),
+      Effect.tap((ok) => Effect.sync(() => supported.set(key, ok))),
     );
   };
 }
