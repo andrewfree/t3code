@@ -1,6 +1,10 @@
 import type { ThreadId } from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 
 /**
  * outcome-ledger trusts a helper role only from a launch it owns: `outcome-ledger worker -- <cli>`
@@ -12,6 +16,13 @@ export const OUTCOME_LEDGER_COMMAND = "outcome-ledger";
 
 /** Bounds the `worker --help` probe so a hung ledger cannot delay a child's launch for long. */
 export const OUTCOME_LEDGER_PROBE_TIMEOUT = "3 seconds";
+
+/** Most ledger path and `PATH` pairs the probe remembers at once; the oldest drops first. */
+export const OUTCOME_LEDGER_PROBE_CACHE_LIMIT = 64;
+
+/** How long a probe's answer stands, so an in-place ledger upgrade or downgrade is seen without a restart. */
+export const OUTCOME_LEDGER_SUPPORTED_TTL_MS = 5 * 60_000;
+export const OUTCOME_LEDGER_UNSUPPORTED_TTL_MS = 60_000;
 
 export interface CliLaunch {
   readonly command: string;
@@ -26,10 +37,9 @@ export const isOutcomeLedgerHelperThread = (threadId: ThreadId): boolean =>
 export type OutcomeLedgerProbeEnv = Readonly<Record<string, string | undefined>> | undefined;
 
 /**
- * Remembers, per resolved ledger path and probe `PATH`, whether that ledger has the `worker`
- * subcommand. A ledger from before it exits 2 on `worker`, so a child wrapped by it would never
- * start. Keying on `PATH` keeps one thread's broken `PATH` from disabling another thread's working
- * one. Any probe failure, timeout, or non-zero exit counts as unsupported.
+ * Whether the ledger at a path, probed with a given `PATH`, has `worker`; an older ledger exits 2 on it.
+ * Only finished probes are remembered, each for its TTL; spawn failures and timeouts answer false for
+ * that launch alone. Concurrent callers for one key share a single probe.
  */
 export function makeOutcomeLedgerWorkerProbe<E, R>(
   run: (
@@ -37,17 +47,47 @@ export function makeOutcomeLedgerWorkerProbe<E, R>(
     env: OutcomeLedgerProbeEnv,
   ) => Effect.Effect<{ readonly code: number | null }, E, R>,
 ): (ledgerPath: string, env: OutcomeLedgerProbeEnv) => Effect.Effect<boolean, never, R> {
-  const supported = new Map<string, boolean>();
-  return (ledgerPath, env) => {
-    const key = `${ledgerPath}\0${env?.PATH ?? ""}`;
-    const known = supported.get(key);
-    if (known !== undefined) return Effect.succeed(known);
-    return run(ledgerPath, env).pipe(
-      Effect.map((result) => result.code === 0),
-      Effect.orElseSucceed(() => false),
-      Effect.tap((ok) => Effect.sync(() => supported.set(key, ok))),
-    );
+  const answers = new Map<string, { readonly supported: boolean; readonly expiresAt: number }>();
+  const inFlight = new Map<string, Deferred.Deferred<boolean>>();
+
+  const remember = (key: string, supported: boolean, now: number) => {
+    answers.delete(key);
+    answers.set(key, {
+      supported,
+      expiresAt:
+        now + (supported ? OUTCOME_LEDGER_SUPPORTED_TTL_MS : OUTCOME_LEDGER_UNSUPPORTED_TTL_MS),
+    });
+    for (const oldest of answers.keys()) {
+      if (answers.size <= OUTCOME_LEDGER_PROBE_CACHE_LIMIT) break;
+      answers.delete(oldest);
+    }
   };
+
+  return (ledgerPath, env) =>
+    Effect.uninterruptibleMask((restore) =>
+      Effect.gen(function* () {
+        const key = `${ledgerPath}\0${env?.PATH ?? ""}`;
+        const answer = answers.get(key);
+        if (answer !== undefined) {
+          if (answer.expiresAt > (yield* Clock.currentTimeMillis)) return answer.supported;
+          answers.delete(key);
+        }
+        const pending = inFlight.get(key);
+        if (pending !== undefined) return yield* restore(Deferred.await(pending));
+
+        const done = Deferred.makeUnsafe<boolean>();
+        inFlight.set(key, done);
+        const exit = yield* Effect.exit(restore(run(ledgerPath, env)));
+        inFlight.delete(key);
+        const supported = Exit.isSuccess(exit) && exit.value.code === 0;
+        if (Exit.isSuccess(exit)) remember(key, supported, yield* Clock.currentTimeMillis);
+        Deferred.doneUnsafe(done, Effect.succeed(supported));
+        if (Exit.isFailure(exit) && !Cause.hasFails(exit.cause)) {
+          return yield* Effect.failCause(exit.cause as Cause.Cause<never>);
+        }
+        return supported;
+      }),
+    );
 }
 
 /**
