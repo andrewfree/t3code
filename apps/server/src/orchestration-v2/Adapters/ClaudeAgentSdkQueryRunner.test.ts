@@ -7,7 +7,7 @@ import * as NodePath from "node:path";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
-import { ProviderSessionId, ThreadId } from "@t3tools/contracts";
+import { CommandId, ProviderSessionId, ThreadId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Deferred from "effect/Deferred";
@@ -20,6 +20,7 @@ import * as TestClock from "effect/testing/TestClock";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { AgentScope } from "@t3tools/shared/AgentScope";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { ProviderEventLoggers } from "@t3tools/provider-core/server/ProviderEventLoggers";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import { signalProcessGroup } from "@t3tools/provider-core/server/processGroup";
@@ -924,3 +925,171 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("Claude CLI pro
     }).pipe(Effect.provide(runner));
   });
 });
+
+describe.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+  "outcome-ledger helper launch",
+  () => {
+    const delegatedThread = IdAllocator.derive.delegatedTaskThread({
+      commandId: CommandId.make("command-helper-ledger"),
+    });
+    const claude = "/opt/claude/bin/claude";
+    const threadPathInterpreter = "t3-ledger-thread-path-sh";
+    // A current ledger accepts `worker --help`; one from before the worker subcommand exits 2.
+    const ledgerScripts = {
+      worker: '#!/bin/sh\n[ "$1" = worker ] && [ "$2" = --help ] && exit 0\nexit 2\n',
+      legacy: "#!/bin/sh\nexit 2\n",
+      // Its interpreter lives only on the thread's PATH, so the probe must run with that PATH.
+      threadPathShebang: `#!/usr/bin/env ${threadPathInterpreter}\n[ "$1" = worker ] && [ "$2" = --help ] && exit 0\nexit 2\n`,
+    } as const;
+
+    const launchedCli = (input: {
+      readonly threadId: ThreadId;
+      readonly ledger: keyof typeof ledgerScripts | "absent";
+      readonly platform?: NodeJS.Platform;
+      readonly scopeArgs?: ReadonlyArray<string>;
+      readonly executableArgs?: ReadonlyArray<string>;
+    }) =>
+      Effect.gen(function* () {
+        const binDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-ledger-bin-"));
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => NodeFS.rmSync(binDir, { recursive: true, force: true })),
+        );
+        // Windows lookup matches only PATHEXT names, so that ledger needs one to be found at all.
+        const windows = input.platform === "win32";
+        const ledger = NodePath.join(binDir, windows ? "outcome-ledger.EXE" : "outcome-ledger");
+        if (input.ledger !== "absent") {
+          NodeFS.writeFileSync(ledger, ledgerScripts[input.ledger], { mode: 0o755 });
+        }
+        NodeFS.writeFileSync(
+          NodePath.join(binDir, threadPathInterpreter),
+          '#!/bin/sh\nexec /bin/sh "$@"\n',
+          { mode: 0o755 },
+        );
+        let options: ClaudeSdk.Options | undefined;
+        const query: NonNullable<ClaudeAgentSdkBindings["query"]> = (params) => {
+          options = params.options;
+          return { close: () => {} } as unknown as ClaudeSdk.Query;
+        };
+        const scopeArgs = input.scopeArgs ?? [];
+        const runnerLayer = makeTestQueryRunner({ query }).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.succeed(AgentScope, {
+                ...AgentScope.defaultValue(),
+                wrap: ({ command, args }) =>
+                  Effect.succeed(
+                    scopeArgs.length === 0
+                      ? { command, args }
+                      : { command: "systemd-run", args: [...scopeArgs, command, ...args] },
+                  ),
+              }),
+              Layer.succeed(HostProcess.Platform, input.platform ?? "darwin"),
+            ),
+          ),
+        );
+        const session = yield* Effect.gen(function* () {
+          const runner = yield* ClaudeAgentSdkQueryRunner;
+          return yield* runner.open({
+            threadId: input.threadId,
+            providerSessionId: ProviderSessionId.make("session-helper-ledger"),
+            options: {
+              sessionId: "native-session-helper-ledger",
+              model: "claude-sonnet-4-6",
+              tools: [],
+              permissionMode: "default",
+              pathToClaudeCodeExecutable: claude,
+              ...(input.executableArgs === undefined
+                ? {}
+                : { executableArgs: [...input.executableArgs] }),
+              env: { ...process.env, PATH: binDir, ...(windows ? { PATHEXT: ".EXE" } : {}) },
+            },
+          });
+        }).pipe(Effect.provide(runnerLayer));
+        yield* Effect.addFinalizer(() => session.close.pipe(Effect.orDie));
+        return {
+          ledger,
+          command: options?.pathToClaudeCodeExecutable,
+          args: options?.executableArgs ?? [],
+        };
+      });
+
+    it.effect("starts a delegated child's CLI under a ledger that supports worker", () =>
+      Effect.gen(function* () {
+        const cli = yield* launchedCli({ threadId: delegatedThread, ledger: "worker" });
+        assert.equal(cli.command, cli.ledger);
+        assert.deepEqual(cli.args, ["worker", "--", claude]);
+      }),
+    );
+
+    it.effect("probes the ledger with the thread's PATH, not the server's", () =>
+      Effect.gen(function* () {
+        const cli = yield* launchedCli({ threadId: delegatedThread, ledger: "threadPathShebang" });
+        assert.equal(cli.command, cli.ledger);
+        assert.deepEqual(cli.args, ["worker", "--", claude]);
+      }),
+    );
+
+    it.effect("starts a top-level thread's CLI directly", () =>
+      Effect.gen(function* () {
+        const cli = yield* launchedCli({
+          threadId: ThreadId.make("thread:top-level-helper-ledger"),
+          ledger: "worker",
+        });
+        assert.equal(cli.command, claude);
+        assert.deepEqual(cli.args, []);
+      }),
+    );
+
+    it.effect("starts a delegated child's CLI directly when the ledger is not installed", () =>
+      Effect.gen(function* () {
+        const cli = yield* launchedCli({ threadId: delegatedThread, ledger: "absent" });
+        assert.equal(cli.command, claude);
+        assert.deepEqual(cli.args, []);
+      }),
+    );
+
+    it.effect("starts a delegated child's CLI directly when the ledger lacks worker", () =>
+      Effect.gen(function* () {
+        const cli = yield* launchedCli({ threadId: delegatedThread, ledger: "legacy" });
+        assert.equal(cli.command, claude);
+        assert.deepEqual(cli.args, []);
+      }),
+    );
+
+    it.effect("starts a delegated child's CLI directly on Windows", () =>
+      Effect.gen(function* () {
+        const cli = yield* launchedCli({
+          threadId: delegatedThread,
+          ledger: "worker",
+          platform: "win32",
+        });
+        assert.equal(cli.command, claude);
+        assert.deepEqual(cli.args, []);
+      }),
+    );
+
+    it.effect("keeps the scope wrapper and executable args in order inside the ledger launch", () =>
+      Effect.gen(function* () {
+        const cli = yield* launchedCli({
+          threadId: delegatedThread,
+          ledger: "worker",
+          platform: "linux",
+          scopeArgs: ["--user", "--scope", "--"],
+          executableArgs: ["--no-warnings", "--max-old-space-size=4096"],
+        });
+        assert.equal(cli.command, cli.ledger);
+        assert.deepEqual(cli.args, [
+          "worker",
+          "--",
+          "systemd-run",
+          "--user",
+          "--scope",
+          "--",
+          claude,
+          "--no-warnings",
+          "--max-old-space-size=4096",
+        ]);
+      }),
+    );
+  },
+);
