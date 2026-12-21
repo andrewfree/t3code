@@ -29,6 +29,8 @@ import * as Semaphore from "effect/Semaphore";
 
 import { withCommandMetrics } from "../observability/Metrics.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
+import * as OutcomeLedgerGuard from "../orchestration-v2/OutcomeLedgerGuard.ts";
+import { userFacingDispatchErrorMessage } from "../orchestration-v2/UserFacingErrors.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as LegacyV1ThreadImporter from "../orchestration-v2/legacy/LegacyV1ThreadImporter.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
@@ -214,6 +216,7 @@ export const make = Effect.gen(function* () {
   const workspacePaths = yield* WorkspacePaths.WorkspacePaths;
   const threadProjections = yield* ProjectionStore.ProjectionStoreV2;
   const eventSink = yield* EventSink.EventSinkV2;
+  const closeoutGuard = yield* OutcomeLedgerGuard.make;
   const idAllocator = yield* IdAllocator.IdAllocatorV2;
   const legacyImporter = yield* LegacyV1ThreadImporter.LegacyV1ThreadImporter;
   const threadCommands = yield* ThreadCommandExecutor.ThreadCommandExecutor;
@@ -841,7 +844,7 @@ export const make = Effect.gen(function* () {
       { recentCommandRuns: { keepRunIds: [] }, runtimeRequestStatuses: ["pending"] },
     );
     if (projection.thread.deletedAt !== null || projection.thread.projectId !== input.projectId) {
-      return;
+      return false;
     }
     const command = {
       type: "thread.delete" as const,
@@ -875,6 +878,7 @@ export const make = Effect.gen(function* () {
         committed.receipt.error ?? "Thread deletion was previously rejected.",
       );
     }
+    return committed.committed;
   });
 
   const deleteChildThreads = Effect.fn("ProjectService.deleteChildThreads")(function* (
@@ -917,6 +921,15 @@ export const make = Effect.gen(function* () {
         }
       }
     }
+    yield* closeoutGuard
+      .withGuard(
+        projectThreads.map((thread) => ({ threadId: thread.id, action: "delete" })),
+        Effect.void,
+      )
+      .pipe(
+        Effect.mapError((cause) => new ProjectInvalidError({ projectId, detail: cause.message })),
+      );
+    let removed = 0;
     // Delete children durably before the project so a failed cascade can be retried.
     yield* Effect.forEach(
       projectThreads,
@@ -924,9 +937,18 @@ export const make = Effect.gen(function* () {
         threadCommands
           .withDeletionLock(threadCommands.withLock(thread.id, deleteChildThread(input, thread.id)))
           .pipe(
-            Effect.mapError(
-              (cause) =>
-                new ProjectOperationError({ operation: "delete-thread", projectId, cause }),
+            Effect.tap((committed) =>
+              Effect.sync(() => {
+                if (committed) removed += 1;
+              }),
+            ),
+            Effect.mapError((cause) =>
+              OutcomeLedgerGuard.isCloseoutHeld(cause)
+                ? new ProjectInvalidError({
+                    projectId,
+                    detail: `${userFacingDispatchErrorMessage(cause) ?? "The outcome ledger held project removal. Check its closeout report before retrying."}${removed === 0 ? "" : ` ${removed} thread(s) were already removed. The project and remaining threads are preserved; retry removal after resolving the hold.`}`,
+                  })
+                : new ProjectOperationError({ operation: "delete-thread", projectId, cause }),
             ),
           ),
       { concurrency: 1, discard: true },

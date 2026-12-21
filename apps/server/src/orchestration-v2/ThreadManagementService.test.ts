@@ -12,6 +12,7 @@ import {
   ProviderInstanceId,
   ProviderThreadId,
   ProviderTurnId,
+  RunId,
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts";
@@ -22,6 +23,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as TestClock from "effect/testing/TestClock";
+import { vi } from "vite-plus/test";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
@@ -39,6 +41,13 @@ import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
+import * as OutcomeLedgerGuard from "./OutcomeLedgerGuard.ts";
+import {
+  makeThread,
+  makeRun,
+  threadCreatedEvent,
+  runEvent,
+} from "../../testkit/PersistenceFixtures.ts";
 
 const driver = ProviderDriverKind.make("codex");
 const codexInstanceId = ProviderInstanceId.make("codex");
@@ -93,6 +102,43 @@ const makeLayer = (options?: {
   );
   return options?.agentScope === undefined ? base : base.pipe(Layer.provide(options.agentScope));
 };
+
+it.effect("stops deferred settlement after a ledger denial instead of keeping a retry armed", () =>
+  Effect.gen(function* () {
+    const sink = yield* EventSink.EventSinkV2;
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const threads = yield* ThreadManagementService.ThreadManagementService;
+    const now = yield* DateTime.now;
+    const threadId = ThreadId.make("deferred-ledger-hold");
+    const thread = makeThread(threadId, now);
+    const run = makeRun(threadId, RunId.make("deferred-ledger-run"), now);
+    yield* sink.write({
+      events: [
+        threadCreatedEvent("deferred-ledger-created", thread),
+        runEvent("deferred-ledger-run", "run.created", run),
+      ],
+    });
+    const dispatch = orchestrator.dispatch;
+    let attempts = 0;
+    using _dispatch = vi.spyOn(orchestrator, "dispatch").mockImplementation((command) => {
+      if (command.type !== "thread.settle") return dispatch(command);
+      attempts += 1;
+      return Effect.fail(
+        new Orchestrator.OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: new EventSink.EventSinkWriteError({
+            eventCount: 1,
+            cause: new OutcomeLedgerGuard.OutcomeLedgerCloseoutError({ reason: "open" }),
+          }),
+        }),
+      );
+    });
+    yield* threads.settleAfterRun({ projectId: thread.projectId, threadId, runId: run.id });
+    expect(attempts).toBe(1);
+    expect((yield* orchestrator.getThreadProjection(threadId)).thread.settledAt).toBeNull();
+  }).pipe(Effect.provide(makeLayer())),
+);
 
 it("stamps authoritative provenance on commands that create threads or messages", () => {
   const command: OrchestrationV2Command = {
