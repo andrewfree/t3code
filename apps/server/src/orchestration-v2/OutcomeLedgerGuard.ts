@@ -10,6 +10,7 @@ import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Context from "effect/Context";
 
 import * as ServerConfig from "../config.ts";
 
@@ -36,16 +37,25 @@ export class OutcomeLedgerCloseoutError extends Schema.TaggedError<OutcomeLedger
   }
 }
 
-export function isCloseoutHeld(cause: unknown): boolean {
+const isSafeHold = Schema.is(
+  Schema.TaggedStruct("OutcomeLedgerCloseoutError", {
+    reason: Schema.Literals(["open", "busy", "uncertain", "unavailable"]),
+  }),
+);
+
+export function closeoutHoldMessage(cause: unknown): string | undefined {
   const seen = new Set<unknown>();
   let current = cause;
   while (typeof current === "object" && current !== null && !seen.has(current)) {
     seen.add(current);
-    if ("_tag" in current && current._tag === "OutcomeLedgerCloseoutError") return true;
+    if (isSafeHold(current))
+      return new OutcomeLedgerCloseoutError({ reason: current.reason }).message;
     current = "cause" in current ? current.cause : undefined;
   }
-  return false;
+  return undefined;
 }
+
+export const isCloseoutHeld = (cause: unknown): boolean => closeoutHoldMessage(cause) !== undefined;
 
 const Request = Schema.fromJsonString(
   Schema.Struct({
@@ -72,6 +82,25 @@ const encodeRequest = Schema.encodeEffect(Request);
 const decodeResponse = Schema.decodeEffect(Response);
 const isCloseoutError = Schema.is(OutcomeLedgerCloseoutError);
 const unavailable = () => new OutcomeLedgerCloseoutError({ reason: "unavailable" });
+const CurrentLease = Context.Reference<
+  | {
+      readonly check: Effect.Effect<void, OutcomeLedgerCloseoutError>;
+      readonly failed: Effect.Effect<never, OutcomeLedgerCloseoutError>;
+    }
+  | undefined
+>("t3/orchestration-v2/OutcomeLedgerGuard/CurrentLease", { defaultValue: () => undefined });
+
+// Only reversible transaction work races the monitor. A committed result owns later publication.
+export const reversible = Effect.fn("OutcomeLedgerGuard.reversible")(function* <A, E, R>(
+  effect: Effect.Effect<A, E, R>,
+) {
+  const lease = yield* CurrentLease;
+  if (lease === undefined) return yield* effect;
+  yield* lease.check;
+  const result = yield* Effect.raceFirst(effect, lease.failed);
+  yield* lease.check;
+  return result;
+});
 
 export const make = Effect.gen(function* () {
   const executable = (yield* HostProcess.Environment).T3_OUTCOME_LEDGER_GUARD;
@@ -140,6 +169,7 @@ export const make = Effect.gen(function* () {
         const ready = yield* Deferred.make<void, OutcomeLedgerCloseoutError>();
         let output = "";
         let received = false;
+        let failure: OutcomeLedgerCloseoutError | undefined;
         const monitor = yield* child.stdout.pipe(
           Stream.decodeText(),
           Stream.runForEach(
@@ -160,7 +190,11 @@ export const make = Effect.gen(function* () {
           ),
           Effect.andThen(Effect.fail(unavailable())),
           Effect.mapError((cause) => (isCloseoutError(cause) ? cause : unavailable())),
-          Effect.tapError((cause) => Deferred.fail(ready, cause)),
+          Effect.tapError((cause) =>
+            Effect.sync(() => {
+              failure = cause;
+            }).pipe(Effect.andThen(Deferred.fail(ready, cause))),
+          ),
           Effect.forkScoped,
         );
         yield* Deferred.await(ready).pipe(
@@ -169,9 +203,18 @@ export const make = Effect.gen(function* () {
             orElse: () => Effect.fail(unavailable()),
           }),
         );
-        if (!(yield* child.isRunning.pipe(Effect.mapError(unavailable))))
-          return yield* unavailable();
-        return yield* Effect.raceFirst(effect, Fiber.join(monitor));
+        const check = Effect.gen(function* () {
+          // Let the reader drain buffered chunks and EOF before inspecting the lease.
+          yield* Effect.yieldNow;
+          if (!(yield* child.isRunning.pipe(Effect.mapError(unavailable))))
+            return yield* unavailable();
+          yield* Effect.yieldNow;
+          if (failure !== undefined) return yield* failure;
+        });
+        yield* check;
+        return yield* effect.pipe(
+          Effect.provideService(CurrentLease, { check, failed: Fiber.join(monitor) }),
+        );
       }),
     );
   });

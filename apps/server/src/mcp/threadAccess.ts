@@ -35,6 +35,7 @@ import * as PeerLinks from "../peer/PeerLinks.ts";
 import { resolveInteractionMode, resolveRuntimeMode } from "./delegatedTaskModes.ts";
 import { fencingLinkOrigin } from "./linkOrigin.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
+import { closeoutHoldMessage } from "../orchestration-v2/OutcomeLedgerGuard.ts";
 
 const delegatedTaskPrefix = "thread:delegated-task:";
 
@@ -158,10 +159,13 @@ export const unavailable = () =>
 
 export const dispatchFailure = (
   error: OrchestratorV2Error | ThreadManagement.ThreadManagementProviderInstanceDisabledError,
-) =>
-  error._tag === "ThreadManagementProviderInstanceDisabledError" ||
-  error._tag === "OrchestratorRuntimeModeAboveCeilingError" ||
-  error._tag === "OrchestratorProviderSelectionBusyError"
+) => {
+  const hold = closeoutHoldMessage(error);
+  if (hold !== undefined)
+    return new OrchestratorMcpFailure({ code: "orchestration_error", message: hold });
+  return error._tag === "ThreadManagementProviderInstanceDisabledError" ||
+    error._tag === "OrchestratorRuntimeModeAboveCeilingError" ||
+    error._tag === "OrchestratorProviderSelectionBusyError"
     ? new OrchestratorMcpFailure({ code: "invalid_request", message: error.message })
     : error._tag === "OrchestratorSteerBlockedByQuestionError" ||
         error._tag === "OrchestratorSubagentThreadReadOnlyError"
@@ -175,6 +179,7 @@ export const dispatchFailure = (
             message: Array.from(error.cause).slice(0, 1000).join(""),
           })
         : unavailable();
+};
 
 export interface CallerLimits {
   readonly runtimeMode: RuntimeMode;

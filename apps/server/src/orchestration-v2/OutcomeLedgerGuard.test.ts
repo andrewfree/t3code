@@ -13,6 +13,10 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
+import * as Sink from "effect/Sink";
+import * as Stream from "effect/Stream";
+import { ChildProcessSpawner } from "effect/process";
 import * as SqlClient from "effect/sql/SqlClient";
 import { vi } from "vite-plus/test";
 
@@ -26,6 +30,7 @@ import {
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
+import * as EventStore from "./EventStore.ts";
 import * as OutcomeLedgerGuard from "./OutcomeLedgerGuard.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as Orchestrator from "./Orchestrator.ts";
@@ -36,6 +41,108 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 const layerConfig = ServerConfig.layerTest(process.cwd(), { prefix: "closeout-config-" });
 const layerPersistence = makePersistenceLayers().layerAll.pipe(Layer.provideMerge(layerConfig));
 const layerDatabase = SqlitePersistence.layerMemory;
+const protocolSpawner = (stdout: Stream.Stream<Uint8Array>) =>
+  ChildProcessSpawner.make(() =>
+    Effect.succeed(
+      ChildProcessSpawner.makeHandle({
+        pid: ChildProcessSpawner.ProcessId(123),
+        exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+        exitStatus: Effect.succeed({ _tag: "Exited", code: ChildProcessSpawner.ExitCode(0) }),
+        isRunning: Effect.succeed(true),
+        kill: () => Effect.void,
+        unref: Effect.succeed(Effect.void),
+        stdin: Sink.drain,
+        stdout,
+        stderr: Stream.empty,
+        all: Stream.empty,
+        getInputFd: () => Sink.drain,
+        getOutputFd: () => Stream.empty,
+      }),
+    ),
+  );
+const allowLine = new TextEncoder().encode('{"version":1,"decision":"allow"}\n');
+
+it.effect("rejects segmented trailing output and immediate stdout EOF before starting work", () =>
+  Effect.gen(function* () {
+    for (const stdout of [
+      Stream.concat(
+        Stream.fromIterable([allowLine, new TextEncoder().encode("{}\n")]),
+        Stream.never,
+      ),
+      Stream.succeed(allowLine),
+    ]) {
+      const guard = yield* OutcomeLedgerGuard.make.pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, protocolSpawner(stdout)),
+      );
+      let started = false;
+      const failure = yield* guard
+        .withGuard(
+          [{ threadId: ThreadId.make("segmented-thread"), action: "delete" }],
+          Effect.sync(() => {
+            started = true;
+          }),
+        )
+        .pipe(Effect.flip);
+      assert.equal(failure.reason, "unavailable");
+      assert.isFalse(started);
+    }
+  }).pipe(
+    Effect.provide(layerConfig),
+    Effect.provideService(HostProcess.Environment, { T3_OUTCOME_LEDGER_GUARD: process.execPath }),
+    Effect.provide(NodeServices.layer),
+  ),
+);
+
+it.effect("returns a durable deletion when the guard monitor fails during publication", () =>
+  Effect.gen(function* () {
+    const output = yield* Queue.unbounded<Uint8Array>();
+    yield* Queue.offer(output, allowLine);
+    yield* Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      const store = yield* EventStore.EventStoreV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const now = yield* DateTime.now;
+      const threadId = ThreadId.make("durable-deletion");
+      const thread = makeThread(threadId, now);
+      yield* sink.write({ events: [threadCreatedEvent("durable-create", thread)] });
+      const publish = store.publishCommitted;
+      using _publish = vi.spyOn(store, "publishCommitted").mockImplementation((events) =>
+        Effect.gen(function* () {
+          assert.isNotNull((yield* projections.getThread(threadId)).deletedAt);
+          yield* Queue.offer(output, new TextEncoder().encode("{}\n"));
+          const lost = yield* OutcomeLedgerGuard.reversible(Effect.void).pipe(Effect.flip);
+          assert.equal(lost.reason, "unavailable");
+          yield* publish(events);
+        }).pipe(Effect.orDie),
+      );
+      const result = yield* sink.commitCommand({
+        commandId: CommandId.make("durable-delete"),
+        commandType: "thread.delete",
+        threadId,
+        acceptedAt: now,
+        events: [
+          {
+            id: EventId.make("durable-delete"),
+            type: "thread.deleted",
+            threadId,
+            occurredAt: now,
+            payload: { ...thread, deletedAt: now },
+          },
+        ],
+        effects: [],
+      });
+      assert.isTrue(result.committed);
+      assert.isNotNull((yield* projections.getThread(threadId)).deletedAt);
+    }).pipe(
+      Effect.provide(layerPersistence),
+      Effect.provideService(
+        ChildProcessSpawner.ChildProcessSpawner,
+        protocolSpawner(Stream.fromQueue(output)),
+      ),
+      Effect.provideService(HostProcess.Environment, { T3_OUTCOME_LEDGER_GUARD: process.execPath }),
+    );
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
 const layerOrchestrator = Layer.mergeAll(
   ProviderReplayHarness.layerWithRegistry(
     { name: "closeout-guard" },

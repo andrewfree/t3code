@@ -11,7 +11,7 @@ import {
   RunId,
   RuntimeRequestId,
   NodeId,
-  type ProjectId,
+  ProjectId,
   ProviderUserInputAnswers,
   ThreadId,
   ThreadTokenUsageSnapshot,
@@ -75,7 +75,22 @@ export class EventSinkStreamError extends Schema.TaggedError<EventSinkStreamErro
   }
 }
 
-export const EventSinkV2Error = Schema.Union([EventSinkWriteError, EventSinkStreamError]);
+export class EventSinkProjectNotEmptyError extends Schema.TaggedError<EventSinkProjectNotEmptyError>()(
+  "EventSinkProjectNotEmptyError",
+  { projectId: ProjectId },
+) {
+  override get message(): string {
+    return "The project gained threads during removal. Earlier deletions are preserved. Review the remaining threads and retry removal.";
+  }
+}
+
+const isProjectNotEmptyAtCommit = Schema.is(EventSinkProjectNotEmptyError);
+export const EventSinkV2Error = Schema.Union([
+  EventSinkWriteError,
+  EventSinkStreamError,
+  EventSinkProjectNotEmptyError,
+  OutcomeLedgerGuard.OutcomeLedgerCloseoutError,
+]);
 export type EventSinkV2Error = typeof EventSinkV2Error.Type;
 
 interface ProviderBatchPublication {
@@ -410,7 +425,9 @@ const layerBase: Layer.Layer<
     ) =>
       publishInOrder(
         (takeLane, restore) =>
-          sql.withTransaction(Effect.tap(restore(transaction), () => takeLane)),
+          sql.withTransaction(
+            OutcomeLedgerGuard.reversible(Effect.tap(restore(transaction), () => takeLane)),
+          ),
         publish,
       );
 
@@ -1308,6 +1325,14 @@ const layerBase: Layer.Layer<
           if (!(yield* commandReceipts.insertIfAbsent(reserved))) {
             return { receipt: yield* existingProjectReceipt(input.commandId), event: undefined };
           }
+          if (input.event.type === "project.deleted") {
+            const remaining = yield* sql`
+              SELECT 1 FROM orchestration_v2_projection_threads
+              WHERE project_id = ${input.projectId} AND deleted_at IS NULL LIMIT 1
+            `;
+            if (remaining.length > 0)
+              return yield* new EventSinkProjectNotEmptyError({ projectId: input.projectId });
+          }
           const event = yield* eventStore.appendProjectEvent(input.event);
           yield* projectStore.apply(event);
           const receipt = { ...reserved, resultSequence: event.sequence };
@@ -1660,9 +1685,10 @@ const layerBase: Layer.Layer<
         ),
       commitProjectCommand: (input) =>
         commitProjectCommandEffect(input).pipe(
-          Effect.mapError(
-            (cause) =>
-              new EventSinkWriteError({ commandId: input.commandId, eventCount: 1, cause }),
+          Effect.mapError((cause) =>
+            isProjectNotEmptyAtCommit(cause)
+              ? cause
+              : new EventSinkWriteError({ commandId: input.commandId, eventCount: 1, cause }),
           ),
         ),
       commitRejectedProjectCommand: (input) =>

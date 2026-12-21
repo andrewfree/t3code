@@ -209,6 +209,7 @@ export class ProjectService extends Context.Service<
 >()("t3/project/ProjectService") {}
 
 const FOLDER_SYNC_INTERVAL_MS = 30_000;
+const isProjectNotEmptyAtCommit = Schema.is(EventSink.EventSinkProjectNotEmptyError);
 
 export const make = Effect.gen(function* () {
   const projects = yield* ProjectStore.ProjectStoreV2;
@@ -433,7 +434,9 @@ export const make = Effect.gen(function* () {
   ) {
     const { projectId } = initial;
     const dispatchError = (cause: unknown) =>
-      new ProjectOperationError({ operation: "dispatch-project-command", projectId, cause });
+      isProjectNotEmptyAtCommit(cause)
+        ? new ProjectInvalidError({ projectId, detail: cause.message })
+        : new ProjectOperationError({ operation: "dispatch-project-command", projectId, cause });
     const workspaceRoot = initial.type === "project.delete" ? undefined : initial.workspaceRoot;
     const planAndCommit = Effect.gen(function* () {
       const project = Option.getOrUndefined(yield* readRow(projectId, { includeDeleted: true }));
