@@ -909,6 +909,159 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService", (it) => {
     }),
   );
 
+  it.effect(
+    "selects submittedOutput preserving JSON null, ordering newest first, excluding rolled_back runs, and scanning untagged continuations",
+    () =>
+      Effect.gen(function* () {
+        const parentThreadId = ThreadId.make("thread:mcp-out-parent");
+        const childThreadId = ThreadId.make("thread:mcp-out-child");
+        const followupTaskId = NodeId.make("node:mcp-out-followup");
+        const originalTaskId = NodeId.make("node:mcp-out-original");
+        const baseScope: McpInvocationScope = {
+          environmentId: EnvironmentId.make("environment:mcp-out"),
+          requestNamespace: "provider-session:mcp-out",
+          thread: {
+            threadId: parentThreadId,
+            providerSessionId: "provider-session:mcp-out",
+            providerInstanceId: ProviderInstanceId.make("codex"),
+          },
+          client: undefined,
+          capabilities: new Set(["orchestration"]),
+          issuedAt: 1,
+        };
+        const parentProjection = makeThreadProjection(parentThreadId, {
+          subagents: [
+            makeSubagent({
+              id: followupTaskId,
+              threadId: parentThreadId,
+              childThreadId,
+              model: "gpt-5.6-terra",
+              status: "completed",
+              completionDelivery: { state: "acknowledged", observedByRunId: null },
+            }),
+            makeSubagent({
+              id: originalTaskId,
+              threadId: parentThreadId,
+              childThreadId,
+              model: "gpt-5.6-terra",
+              status: "completed",
+              completionDelivery: { state: "acknowledged", observedByRunId: null },
+            }),
+          ],
+        });
+        const mkRun = (id: string, ordinal: number, overrides: Partial<OrchestrationV2Run> = {}) =>
+          makeRun({
+            id: RunId.make(id),
+            threadId: childThreadId,
+            ordinal,
+            status: "completed",
+            startedAt: DateTime.makeUnsafe(`2026-10-25T10:0${ordinal}:00Z`),
+            completedAt: DateTime.makeUnsafe(`2026-10-25T10:0${ordinal}:30Z`),
+            ...overrides,
+          });
+        let childRuns: ReadonlyArray<OrchestrationV2Run> = [];
+
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+
+          // Case 1: newer follow-up run output wins over older childRun output.
+          childRuns = [
+            mkRun("run:f1", 1, {
+              delegatedTaskId: followupTaskId,
+              output: {
+                value: { version: "old" },
+                submittedAt: "2026-10-25T10:01:20Z",
+              },
+            }),
+            mkRun("run:f2", 2, {
+              delegatedTaskId: followupTaskId,
+              output: {
+                value: { version: "new" },
+                submittedAt: "2026-10-25T10:02:20Z",
+              },
+            }),
+            mkRun("run:f3", 3, {
+              delegatedTaskId: followupTaskId,
+            }),
+          ];
+          const newest = yield* service.taskStatus(baseScope, followupTaskId);
+          assert.deepEqual(newest.output, { version: "new" });
+
+          // Case 2: JSON null on executionRun is preserved (not replaced by earlier run output).
+          childRuns = [
+            mkRun("run:f1", 1, {
+              delegatedTaskId: followupTaskId,
+              output: {
+                value: { version: "old" },
+                submittedAt: "2026-10-25T10:01:20Z",
+              },
+            }),
+            mkRun("run:f2", 2, {
+              delegatedTaskId: followupTaskId,
+              output: { value: null, submittedAt: "2026-10-25T10:02:20Z" },
+            }),
+          ];
+          const jsonNull = yield* service.taskStatus(baseScope, followupTaskId);
+          assert.strictEqual(jsonNull.output, null);
+          assert.isTrue("output" in jsonNull);
+
+          // Case 3: rolled_back run output is excluded in favor of kept run output.
+          childRuns = [
+            mkRun("run:f1", 1, {
+              delegatedTaskId: followupTaskId,
+              output: {
+                value: { version: "kept" },
+                submittedAt: "2026-10-25T10:01:20Z",
+              },
+            }),
+            mkRun("run:f2", 2, {
+              delegatedTaskId: followupTaskId,
+              status: "rolled_back",
+              output: {
+                value: { version: "reverted" },
+                submittedAt: "2026-10-25T10:02:20Z",
+              },
+            }),
+          ];
+          const afterRollback = yield* service.taskStatus(baseScope, followupTaskId);
+          assert.deepEqual(afterRollback.output, { version: "kept" });
+
+          // Case 4: original untagged task finds intermediate continuation output when final wake has none.
+          childRuns = [
+            mkRun("run:o1", 1, {}),
+            mkRun("run:o2", 2, {
+              output: {
+                value: { version: "mid" },
+                submittedAt: "2026-10-25T10:02:20Z",
+              },
+            }),
+            mkRun("run:o3", 3, {}),
+          ];
+          const untagged = yield* service.taskStatus(baseScope, originalTaskId);
+          assert.deepEqual(untagged.output, { version: "mid" });
+        }).pipe(
+          Effect.provide(
+            layerOrchestratorMcp({
+              wrapThreads: (real) =>
+                ThreadManagementService.ThreadManagementService.of({
+                  ...real,
+                  getThreadRecords: (threadId) =>
+                    Effect.succeed(
+                      threadId === parentThreadId
+                        ? parentProjection
+                        : makeThreadProjection(childThreadId, {
+                            thread: { title: "Child output" },
+                            runs: childRuns,
+                          }),
+                    ),
+                  delegatedTaskResultPending: () => Effect.succeed(false),
+                }),
+            }),
+          ),
+        );
+      }),
+  );
+
   it.effect("takes a silent run's report only from the same task's earlier runs", () =>
     Effect.gen(function* () {
       const parentThreadId = ThreadId.make("thread:mcp-report-parent");

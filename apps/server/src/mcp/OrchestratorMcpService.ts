@@ -2334,11 +2334,35 @@ const make = Effect.gen(function* () {
         ? (taskResultRun ?? childRun)
         : (childControls.runs.find((run) => run.id === resultTransfer?.sourcePoint.runId) ??
           childRun);
+    const outputCandidateRuns = (
+      followupRuns !== undefined
+        ? followupRuns
+        : (() => {
+            if (childRun === undefined) return [];
+            const upperOrdinal =
+              task.result === null
+                ? (taskResultRun?.ordinal ?? executionRun?.ordinal ?? childRun.ordinal)
+                : (executionRun?.ordinal ?? childRun.ordinal);
+            return [
+              childRun,
+              ...childControls.runs.filter(
+                (run) =>
+                  run.delegatedTaskId === undefined &&
+                  run.ordinal >= childRun.ordinal &&
+                  run.ordinal <= upperOrdinal,
+              ),
+            ];
+          })()
+    )
+      .filter((run) => run.status !== "rolled_back")
+      .filter((run, index, list) => list.findIndex((other) => other.id === run.id) === index)
+      .toSorted((a, b) => b.ordinal - a.ordinal);
     const submittedOutput =
-      executionRun?.output?.value ??
-      [...(followupRuns ?? []), ...(childRun === undefined ? [] : [childRun])]
-        .toReversed()
-        .find((run) => run.output !== undefined)?.output?.value;
+      executionRun !== undefined &&
+      executionRun.status !== "rolled_back" &&
+      executionRun.output !== undefined
+        ? executionRun.output.value
+        : outputCandidateRuns.find((run) => run.output !== undefined)?.output?.value;
     const modelSelection = executionRun?.modelSelection ??
       childControls.thread.modelSelection ?? {
         instanceId: task.providerInstanceId,
