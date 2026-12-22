@@ -4072,6 +4072,7 @@ export const OrchestrationV2Command = Schema.Union([
     workspaceStrategy: Schema.optional(OrchestrationV2ThreadLaunchWorkspaceStrategy),
     // Defaults to settled_only; fire-and-forget wakes require always.
     completionWake: Schema.optional(Schema.Literals(["always", "settled_only"])),
+    outputSchema: Schema.optional(Schema.Record(Schema.String, Schema.Json)),
     createdAt: Schema.optional(Schema.DateTimeUtc),
   }),
   Schema.Struct({

@@ -42,8 +42,10 @@ import {
   type OrchestrationV2ThreadProjection,
   type ServerProvider,
 } from "@t3tools/contracts";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
+import * as Digest from "effect/crypto/Digest";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -100,6 +102,7 @@ import type { McpInvocationScope } from "./McpInvocationContext.ts";
 import { idleThreadProjection, liveThreadShell } from "./McpToolAccess.testkit.ts";
 import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
 import { resolveRuntimeMode } from "./delegatedTaskModes.ts";
+import { launchCommandId } from "./threadAccess.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 
 const decodeTarget = Schema.decodeUnknownEffect(OrchestratorMcpTarget);
@@ -904,6 +907,159 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService", (it) => {
         ),
       );
     }),
+  );
+
+  it.effect(
+    "selects submittedOutput preserving JSON null, ordering newest first, excluding rolled_back runs, and scanning untagged continuations",
+    () =>
+      Effect.gen(function* () {
+        const parentThreadId = ThreadId.make("thread:mcp-out-parent");
+        const childThreadId = ThreadId.make("thread:mcp-out-child");
+        const followupTaskId = NodeId.make("node:mcp-out-followup");
+        const originalTaskId = NodeId.make("node:mcp-out-original");
+        const baseScope: McpInvocationScope = {
+          environmentId: EnvironmentId.make("environment:mcp-out"),
+          requestNamespace: "provider-session:mcp-out",
+          thread: {
+            threadId: parentThreadId,
+            providerSessionId: "provider-session:mcp-out",
+            providerInstanceId: ProviderInstanceId.make("codex"),
+          },
+          client: undefined,
+          capabilities: new Set(["orchestration"]),
+          issuedAt: 1,
+        };
+        const parentProjection = makeThreadProjection(parentThreadId, {
+          subagents: [
+            makeSubagent({
+              id: followupTaskId,
+              threadId: parentThreadId,
+              childThreadId,
+              model: "gpt-5.6-terra",
+              status: "completed",
+              completionDelivery: { state: "acknowledged", observedByRunId: null },
+            }),
+            makeSubagent({
+              id: originalTaskId,
+              threadId: parentThreadId,
+              childThreadId,
+              model: "gpt-5.6-terra",
+              status: "completed",
+              completionDelivery: { state: "acknowledged", observedByRunId: null },
+            }),
+          ],
+        });
+        const mkRun = (id: string, ordinal: number, overrides: Partial<OrchestrationV2Run> = {}) =>
+          makeRun({
+            id: RunId.make(id),
+            threadId: childThreadId,
+            ordinal,
+            status: "completed",
+            startedAt: DateTime.makeUnsafe(`2026-10-25T10:0${ordinal}:00Z`),
+            completedAt: DateTime.makeUnsafe(`2026-10-25T10:0${ordinal}:30Z`),
+            ...overrides,
+          });
+        let childRuns: ReadonlyArray<OrchestrationV2Run> = [];
+
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+
+          // Case 1: newer follow-up run output wins over older childRun output.
+          childRuns = [
+            mkRun("run:f1", 1, {
+              delegatedTaskId: followupTaskId,
+              output: {
+                value: { version: "old" },
+                submittedAt: "2026-10-25T10:01:20Z",
+              },
+            }),
+            mkRun("run:f2", 2, {
+              delegatedTaskId: followupTaskId,
+              output: {
+                value: { version: "new" },
+                submittedAt: "2026-10-25T10:02:20Z",
+              },
+            }),
+            mkRun("run:f3", 3, {
+              delegatedTaskId: followupTaskId,
+            }),
+          ];
+          const newest = yield* service.taskStatus(baseScope, followupTaskId);
+          assert.deepEqual(newest.output, { version: "new" });
+
+          // Case 2: JSON null on executionRun is preserved (not replaced by earlier run output).
+          childRuns = [
+            mkRun("run:f1", 1, {
+              delegatedTaskId: followupTaskId,
+              output: {
+                value: { version: "old" },
+                submittedAt: "2026-10-25T10:01:20Z",
+              },
+            }),
+            mkRun("run:f2", 2, {
+              delegatedTaskId: followupTaskId,
+              output: { value: null, submittedAt: "2026-10-25T10:02:20Z" },
+            }),
+          ];
+          const jsonNull = yield* service.taskStatus(baseScope, followupTaskId);
+          assert.strictEqual(jsonNull.output, null);
+          assert.isTrue("output" in jsonNull);
+
+          // Case 3: rolled_back run output is excluded in favor of kept run output.
+          childRuns = [
+            mkRun("run:f1", 1, {
+              delegatedTaskId: followupTaskId,
+              output: {
+                value: { version: "kept" },
+                submittedAt: "2026-10-25T10:01:20Z",
+              },
+            }),
+            mkRun("run:f2", 2, {
+              delegatedTaskId: followupTaskId,
+              status: "rolled_back",
+              output: {
+                value: { version: "reverted" },
+                submittedAt: "2026-10-25T10:02:20Z",
+              },
+            }),
+          ];
+          const afterRollback = yield* service.taskStatus(baseScope, followupTaskId);
+          assert.deepEqual(afterRollback.output, { version: "kept" });
+
+          // Case 4: original untagged task finds intermediate continuation output when final wake has none.
+          childRuns = [
+            mkRun("run:o1", 1, {}),
+            mkRun("run:o2", 2, {
+              output: {
+                value: { version: "mid" },
+                submittedAt: "2026-10-25T10:02:20Z",
+              },
+            }),
+            mkRun("run:o3", 3, {}),
+          ];
+          const untagged = yield* service.taskStatus(baseScope, originalTaskId);
+          assert.deepEqual(untagged.output, { version: "mid" });
+        }).pipe(
+          Effect.provide(
+            layerOrchestratorMcp({
+              wrapThreads: (real) =>
+                ThreadManagementService.ThreadManagementService.of({
+                  ...real,
+                  getThreadRecords: (threadId) =>
+                    Effect.succeed(
+                      threadId === parentThreadId
+                        ? parentProjection
+                        : makeThreadProjection(childThreadId, {
+                            thread: { title: "Child output" },
+                            runs: childRuns,
+                          }),
+                    ),
+                  delegatedTaskResultPending: () => Effect.succeed(false),
+                }),
+            }),
+          ),
+        );
+      }),
   );
 
   it.effect("takes a silent run's report only from the same task's earlier runs", () =>
@@ -4771,6 +4927,77 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService thread list", (it) => {
       );
     }).pipe(Effect.provide(paged));
   });
+
+  it.effect(
+    "listThreads matches both launch and delegated-task IDs for clientRequestId and honors includeSubagents",
+    () =>
+      Effect.gen(function* () {
+        const digest = yield* Digest.Digest;
+        const launchId = ThreadId.make(
+          yield* launchCommandId(client.requestNamespace, "req-shared").pipe(
+            Effect.provideService(Digest.Digest, digest),
+          ),
+        );
+        const delegatedId = IdAllocator.derive.delegatedTaskThread({
+          commandId: OrchestratorMcpService.stableCommandId({
+            scope: client,
+            requestKey: "req-shared",
+            operation: "delegate-task",
+          }),
+        });
+        const entries: ReadonlyArray<OrchestrationV2ThreadShell> = [
+          shell(launchId, "project:a", false),
+          shell(delegatedId, "project:a", false),
+        ];
+        const queriedIds: Array<ThreadId | undefined> = [];
+        const lookupLayer = layerOrchestratorMcp({
+          wrapThreads: (real) =>
+            ThreadManagementService.ThreadManagementService.of({
+              ...real,
+              listProjectThreads: (input) => {
+                queriedIds.push(input.threadId);
+                return Effect.succeed(
+                  entries.filter(
+                    (thread) =>
+                      (input.threadId === undefined || thread.id === input.threadId) &&
+                      (input.projectId === undefined || thread.projectId === input.projectId),
+                  ),
+                );
+              },
+              getShellSnapshot: (options) => {
+                const threadIds = options?.threadIds ?? [];
+                return Effect.succeed(
+                  makeShellSnapshot(entries.filter((thread) => threadIds.includes(thread.id))),
+                );
+              },
+            }),
+        });
+        yield* Effect.gen(function* () {
+          const mcp = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const both = yield* mcp.listThreads(client, {
+            allProjects: true,
+            clientRequestId: "req-shared",
+          });
+          assert.deepStrictEqual(
+            both.threads.map((thread) => thread.threadId).toSorted(),
+            [delegatedId, launchId].toSorted(),
+          );
+          assert.deepStrictEqual(queriedIds, [launchId, delegatedId]);
+
+          queriedIds.length = 0;
+          const launchOnly = yield* mcp.listThreads(client, {
+            allProjects: true,
+            clientRequestId: "req-shared",
+            includeSubagents: false,
+          });
+          assert.deepStrictEqual(
+            launchOnly.threads.map((thread) => thread.threadId),
+            [launchId],
+          );
+          assert.deepStrictEqual(queriedIds, [launchId]);
+        }).pipe(Effect.provide(lookupLayer));
+      }),
+  );
 });
 
 describe("OrchestratorMcpService thread stop", () => {
@@ -5188,6 +5415,220 @@ describe("OrchestratorMcpService thread stop", () => {
           );
           assert.equal(childAfter.runs.find((run) => run.id === sent.runId)?.status, "cancelled");
           assert.isFalse(Orchestrator.threadHasUnfinishedWork(childAfter));
+        }).pipe(Effect.provide(layerTest));
+      }),
+  );
+
+  it.effect(
+    "delegate_task validates outputSchema, surfaces submitted output without accepted terminal, and reconciles listThreads by clientRequestId",
+    () =>
+      Effect.gen(function* () {
+        const driver = ProviderDriverKind.make("codex");
+        const instanceId = ProviderInstanceId.make("codex");
+        const modelSelection = { instanceId, model: "gpt-5.4" };
+        const cwd = yield* checkpointWorkspace("delegate-output-schema");
+        const turns: Array<McpToolkitSupport.ScriptedStartedTurn> = [];
+        const adapter = McpToolkitSupport.makeScriptedProviderAdapter({
+          instanceId,
+          driver,
+          model: modelSelection.model,
+          cwd,
+          capabilities: CodexProviderCapabilities,
+          turns,
+        });
+        const layerTest = OrchestratorMcpService.layer.pipe(
+          Layer.provideMerge(
+            McpToolkitSupport.makeMcpTestBaseLayer({
+              prefix: "t3-delegate-output-schema-",
+              name: "delegate-output-schema",
+              adapterRegistry: ProviderAdapterRegistry.layerSingle(adapter),
+              providerRegistry: ProviderRegistryMock.layer([
+                {
+                  instanceId,
+                  driver,
+                  enabled: true,
+                  installed: true,
+                  version: "test",
+                  status: "ready",
+                  auth: { status: "authenticated" },
+                  checkedAt: "2026-09-13T00:00:00.000Z",
+                  models: [
+                    {
+                      slug: modelSelection.model,
+                      name: modelSelection.model,
+                      isCustom: false,
+                      capabilities: null,
+                    },
+                  ],
+                  slashCommands: [],
+                  skills: [],
+                },
+              ]),
+              environmentDescriptor: defaultEnvDescriptor,
+            }),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const threadManagement = yield* ThreadManagementService.ThreadManagementService;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const parentThreadId = ThreadId.make("thread:delegate-output-parent");
+          const projectId = ProjectId.make("project:delegate-output");
+          const watch = (predicate: (event: OrchestrationV2StoredEvent["event"]) => boolean) =>
+            orchestrator.streamDomainEvents.pipe(
+              Stream.filter(predicate),
+              Stream.take(1),
+              Stream.runDrain,
+              Effect.forkScoped,
+            );
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("create-parent"),
+            threadId: parentThreadId,
+            projectId,
+            title: "Parent",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: cwd,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          const parentRunning = yield* watch(
+            (event) => event.type === "provider-turn.updated" && event.payload.status === "running",
+          );
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("start-parent"),
+            threadId: parentThreadId,
+            messageId: MessageId.make("message:start-parent"),
+            text: "Delegate structured task",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* worker.drain();
+          yield* Fiber.join(parentRunning);
+
+          const scope: McpInvocationScope = {
+            environmentId: defaultEnvDescriptor.environmentId,
+            requestNamespace: `provider-session:${parentThreadId}`,
+            thread: {
+              threadId: parentThreadId,
+              providerSessionId: `provider-session:${parentThreadId}`,
+              providerInstanceId: instanceId,
+            },
+            client: undefined,
+            capabilities: new Set(["orchestration"]),
+            issuedAt: 1,
+          };
+
+          const remoteErr = yield* service
+            .delegateTask(scope, {
+              task: "Remote structured task",
+              target: { environmentId: EnvironmentId.make("environment:remote-other") },
+              outputSchema: { type: "object" },
+            })
+            .pipe(Effect.flip);
+          assert.equal(remoteErr.code, "invalid_request");
+
+          const oversizedErr = yield* service
+            .delegateTask(scope, {
+              task: "Oversized schema task",
+              outputSchema: { type: "object", description: "x".repeat(33_000) },
+              clientRequestId: "delegate-oversized-schema",
+            })
+            .pipe(Effect.flip);
+          assert.equal(oversizedErr.code, "invalid_request");
+          assert.equal(
+            (yield* orchestrator.getThreadProjection(parentThreadId)).subagents.length,
+            0,
+          );
+
+          const outputSchema = {
+            type: "object",
+            properties: { summary: { type: "string" } },
+            required: ["summary"],
+            additionalProperties: false,
+          } as const;
+          const childRunning = yield* watch(
+            (event) =>
+              event.type === "provider-turn.updated" &&
+              event.threadId !== parentThreadId &&
+              event.payload.status === "running",
+          );
+          const delegated = yield* service.delegateTask(scope, {
+            task: "Return structured summary",
+            outputSchema,
+            mode: "async",
+            clientRequestId: "delegate-with-schema",
+          });
+          yield* worker.drain();
+          yield* Fiber.join(childRunning);
+          const childThreadId = delegated.childThreadId!;
+          const childProjectionBefore = yield* orchestrator.getThreadProjection(childThreadId);
+          assert.deepEqual(childProjectionBefore.runs[0]?.outputSchema, outputSchema);
+
+          const beforeSubmit = yield* service.taskStatus(scope, delegated.taskId);
+          assert.isUndefined(beforeSubmit.output);
+
+          const found = yield* service.listThreads(scope, {
+            allProjects: true,
+            clientRequestId: "delegate-with-schema",
+          });
+          assert.deepStrictEqual(
+            found.threads.map((thread) => thread.threadId),
+            [childThreadId],
+          );
+
+          yield* threadManagement.submitRunOutput({
+            threadId: childThreadId,
+            commandId: CommandId.make("submit-child-output"),
+            json: JSON.stringify({ summary: "verified" }),
+          });
+          yield* worker.drain();
+
+          const child = turns.find((entry) => entry.turn.threadId === childThreadId)!;
+          const childTurn = (yield* orchestrator.getThreadProjection(childThreadId))
+            .providerTurns[0]!;
+          const childSettled = yield* watch(
+            (event) =>
+              event.type === "run.updated" &&
+              event.threadId === childThreadId &&
+              event.payload.status !== "running",
+          );
+          const now = yield* DateTime.now;
+          yield* Effect.forEach(
+            [
+              {
+                type: "provider_turn.updated",
+                driver,
+                providerTurn: { ...childTurn, status: "completed", completedAt: now },
+              },
+              {
+                type: "turn.terminal",
+                driver,
+                providerThreadId: childTurn.providerThreadId,
+                providerTurnId: childTurn.id,
+                runOrdinal: child.turn.runOrdinal,
+                status: "completed",
+                failure: null,
+                threadDisposition: "reusable",
+              },
+            ] satisfies ReadonlyArray<ProviderAdapter.ProviderAdapterEvent>,
+            (event) => Queue.offer(child.events, event),
+            { discard: true },
+          );
+          yield* Fiber.join(childSettled);
+          yield* worker.drain();
+
+          const afterSubmit = yield* service.taskStatus(scope, delegated.taskId);
+          assert.equal(afterSubmit.status, "completed");
+          assert.deepEqual(afterSubmit.output, { summary: "verified" });
         }).pipe(Effect.provide(layerTest));
       }),
   );

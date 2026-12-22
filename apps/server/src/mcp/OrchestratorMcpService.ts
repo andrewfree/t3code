@@ -103,6 +103,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import {
   SUBAGENT_RESULT_TURN_ITEM_TYPES,
   subagentResultForRun,
@@ -127,6 +128,7 @@ import {
 } from "../orchestration-v2/RestartBackgroundNote.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import { placeholderThreadTitle } from "../orchestration-v2/placeholderThreadTitle.ts";
+import { outputRequestProblem } from "../orchestration-v2/runOutput.ts";
 import { firstLineTitle } from "./firstLineTitle.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
@@ -2332,6 +2334,35 @@ const make = Effect.gen(function* () {
         ? (taskResultRun ?? childRun)
         : (childControls.runs.find((run) => run.id === resultTransfer?.sourcePoint.runId) ??
           childRun);
+    const outputCandidateRuns = (
+      followupRuns !== undefined
+        ? followupRuns
+        : (() => {
+            if (childRun === undefined) return [];
+            const upperOrdinal =
+              task.result === null
+                ? (taskResultRun?.ordinal ?? executionRun?.ordinal ?? childRun.ordinal)
+                : (executionRun?.ordinal ?? childRun.ordinal);
+            return [
+              childRun,
+              ...childControls.runs.filter(
+                (run) =>
+                  run.delegatedTaskId === undefined &&
+                  run.ordinal >= childRun.ordinal &&
+                  run.ordinal <= upperOrdinal,
+              ),
+            ];
+          })()
+    )
+      .filter((run) => run.status !== "rolled_back")
+      .filter((run, index, list) => list.findIndex((other) => other.id === run.id) === index)
+      .toSorted((a, b) => b.ordinal - a.ordinal);
+    const submittedOutput =
+      executionRun !== undefined &&
+      executionRun.status !== "rolled_back" &&
+      executionRun.output !== undefined
+        ? executionRun.output.value
+        : outputCandidateRuns.find((run) => run.output !== undefined)?.output?.value;
     const modelSelection = executionRun?.modelSelection ??
       childControls.thread.modelSelection ?? {
         instanceId: task.providerInstanceId,
@@ -2354,6 +2385,7 @@ const make = Effect.gen(function* () {
       executedModel: runExecutedModel(childControls, executionRun),
       options: modelSelection.options ?? [],
       summary: derivedResult,
+      ...(submittedOutput === undefined ? {} : { output: submittedOutput }),
       resultContextTransferId,
       latestTerminalRunId: terminalRun?.id ?? null,
       latestTerminalStatus:
@@ -3334,6 +3366,12 @@ const make = Effect.gen(function* () {
           ? undefined
           : PeerForwarding.remoteTarget(callerScope, input.target.environmentId);
       if (input.target !== undefined && environmentId !== undefined) {
+        if (input.outputSchema !== undefined) {
+          return yield* failure(
+            "invalid_request",
+            "outputSchema is not supported on remote delegated tasks.",
+          );
+        }
         yield* requireCapability(callerScope);
         const scope = yield* requireThreadScope(callerScope, "delegate_task");
         // The task's child runs as an ordinary thread there; this thread keeps the task.
@@ -3370,6 +3408,12 @@ const make = Effect.gen(function* () {
         );
       }
       const providers = yield* loadProviders;
+      if (input.outputSchema !== undefined) {
+        const schemaProblem = outputRequestProblem(input.outputSchema, { text: taskPrompt(input) });
+        if (schemaProblem !== null) {
+          return yield* failure("invalid_request", schemaProblem);
+        }
+      }
       const key = yield* requestKey(input.clientRequestId);
       const commandId = stableCommandId({
         scope,
@@ -3503,6 +3547,7 @@ const make = Effect.gen(function* () {
               // delegations deliver through the blocking tool call until `awaitTask`
               // gives up the wait (timeout, cancelled call) and upgrades the wake.
               completionWake: input.mode === "wait" ? "settled_only" : "always",
+              ...(input.outputSchema === undefined ? {} : { outputSchema: input.outputSchema }),
             })
             .pipe(
               Effect.mapError((error) =>
@@ -4015,7 +4060,11 @@ const make = Effect.gen(function* () {
         input.statuses === undefined || input.statuses.length === 0
           ? null
           : new Set(input.statuses);
-      const threadId =
+      const includeSubagents = input.includeSubagents !== false;
+      const liveCandidatesOnly =
+        statuses !== null &&
+        [...statuses].every((status) => LIVE_LISTED_THREAD_STATUSES.has(status));
+      const launchThreadId =
         input.clientRequestId === undefined
           ? undefined
           : ThreadId.make(
@@ -4023,17 +4072,51 @@ const make = Effect.gen(function* () {
                 Effect.provideService(Digest.Digest, digest),
               ),
             );
-      const projectThreads = yield* threadManagement
+      const delegatedThreadId =
+        input.clientRequestId !== undefined && includeSubagents
+          ? IdAllocator.derive.delegatedTaskThread({
+              commandId: stableCommandId({
+                scope,
+                requestKey: input.clientRequestId,
+                operation: "delegate-task",
+              }),
+            })
+          : undefined;
+      const listedLaunchThreads = yield* threadManagement
         .listProjectThreads({
-          threadId,
+          threadId: launchThreadId,
           projectId: projectId ?? undefined,
-          includeSubagents: input.includeSubagents !== false,
+          includeSubagents,
           // The index can rule out inactive threads. Shells still determine the exact status.
-          liveCandidatesOnly:
-            statuses !== null &&
-            [...statuses].every((status) => LIVE_LISTED_THREAD_STATUSES.has(status)),
+          liveCandidatesOnly,
         })
         .pipe(Effect.mapError(listFailure));
+      const listedDelegatedThreads =
+        delegatedThreadId !== undefined && delegatedThreadId !== launchThreadId
+          ? yield* threadManagement
+              .listProjectThreads({
+                threadId: delegatedThreadId,
+                projectId: projectId ?? undefined,
+                includeSubagents,
+                liveCandidatesOnly,
+              })
+              .pipe(Effect.mapError(listFailure))
+          : [];
+      const projectThreads =
+        listedDelegatedThreads.length === 0
+          ? listedLaunchThreads
+          : [
+              ...new Map(
+                [...listedLaunchThreads, ...listedDelegatedThreads].map((thread) => [
+                  thread.id,
+                  thread,
+                ]),
+              ).values(),
+            ].toSorted(
+              (left, right) =>
+                DateTime.toEpochMillis(right.updatedAt) - DateTime.toEpochMillis(left.updatedAt) ||
+                right.id.localeCompare(left.id),
+            );
       const nowMs = yield* Clock.currentTimeMillis;
       const titleContains = input.titleContains?.normalize("NFC").toLocaleLowerCase();
       const candidates = projectThreads
