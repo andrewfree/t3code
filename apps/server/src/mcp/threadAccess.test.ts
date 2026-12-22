@@ -21,9 +21,35 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import { liveThreadShell } from "./McpToolAccess.testkit.ts";
-import { assertTargetWithinLimits, readThread } from "./threadAccess.ts";
+import { assertTargetWithinLimits, readThread, dispatchFailure } from "./threadAccess.ts";
+import * as EventSink from "../orchestration-v2/EventSink.ts";
+import * as OutcomeLedgerGuard from "../orchestration-v2/OutcomeLedgerGuard.ts";
 
 const bareId = ThreadId.make("5d0b4a3e-8c1f-4a52-9d37-2f6c7e1b9a04");
+
+it("maps nested guard reasons to safe MCP errors without exposing arbitrary diagnostics", () => {
+  const wrapped = (cause: unknown) =>
+    new Orchestrator.OrchestratorDispatchError({
+      commandId: CommandId.make("mcp-closeout"),
+      commandType: "thread.delete",
+      cause: new EventSink.EventSinkWriteError({ eventCount: 1, cause }),
+    });
+  for (const reason of ["open", "busy", "uncertain", "unavailable"] as const) {
+    const safe = new OutcomeLedgerGuard.OutcomeLedgerCloseoutError({ reason });
+    const result = dispatchFailure(
+      wrapped({ _tag: safe._tag, reason, message: "PRIVATE DIAGNOSTIC" }),
+    );
+    expect(result.message).toBe(safe.message);
+    expect(result.code).toBe("orchestration_error");
+    expect(result.message).not.toContain("PRIVATE");
+  }
+  for (const cause of [
+    new Error("PRIVATE DIAGNOSTIC"),
+    { _tag: "OutcomeLedgerCloseoutError", reason: "PRIVATE DIAGNOSTIC" },
+  ]) {
+    expect(dispatchFailure(wrapped(cause)).message).toBe("The operation could not be completed.");
+  }
+});
 const claudeCode: McpInvocationContext.McpClientCaller = {
   sessionId: "thread-access",
   label: "Claude Code",

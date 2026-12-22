@@ -11,7 +11,7 @@ import {
   RunId,
   RuntimeRequestId,
   NodeId,
-  type ProjectId,
+  ProjectId,
   ProviderUserInputAnswers,
   ThreadId,
   ThreadTokenUsageSnapshot,
@@ -45,6 +45,7 @@ import * as EventStore from "./EventStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
+import * as OutcomeLedgerGuard from "./OutcomeLedgerGuard.ts";
 
 export class EventSinkWriteError extends Schema.TaggedError<EventSinkWriteError>()(
   "EventSinkWriteError",
@@ -74,7 +75,22 @@ export class EventSinkStreamError extends Schema.TaggedError<EventSinkStreamErro
   }
 }
 
-export const EventSinkV2Error = Schema.Union([EventSinkWriteError, EventSinkStreamError]);
+export class EventSinkProjectNotEmptyError extends Schema.TaggedError<EventSinkProjectNotEmptyError>()(
+  "EventSinkProjectNotEmptyError",
+  { projectId: ProjectId },
+) {
+  override get message(): string {
+    return "The project gained threads during removal. Earlier deletions are preserved. Review the remaining threads and retry removal.";
+  }
+}
+
+const isProjectNotEmptyAtCommit = Schema.is(EventSinkProjectNotEmptyError);
+export const EventSinkV2Error = Schema.Union([
+  EventSinkWriteError,
+  EventSinkStreamError,
+  EventSinkProjectNotEmptyError,
+  OutcomeLedgerGuard.OutcomeLedgerCloseoutError,
+]);
 export type EventSinkV2Error = typeof EventSinkV2Error.Type;
 
 interface ProviderBatchPublication {
@@ -338,6 +354,7 @@ const layerBase: Layer.Layer<
     const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
     const projectStore = yield* ProjectStore.ProjectStoreV2;
     const turnItemPositions = yield* TurnItemPositionStore.TurnItemPositionStoreV2;
+    const closeoutGuard = yield* OutcomeLedgerGuard.make;
     const liveEvents = yield* PubSub.unbounded<OrchestrationV2StoredEvent>();
     const liveReactorEvents: Record<
       ReactorEventStream,
@@ -449,7 +466,9 @@ const layerBase: Layer.Layer<
     ) =>
       publishInOrder(
         (takeLane, restore) =>
-          sql.withTransaction(Effect.tap(restore(transaction), () => takeLane)),
+          sql.withTransaction(
+            OutcomeLedgerGuard.reversible(Effect.tap(restore(transaction), () => takeLane)),
+          ),
         publish,
       );
 
@@ -1284,6 +1303,45 @@ const layerBase: Layer.Layer<
       };
     });
 
+    const guardedCommitCommand = Effect.fn("orchestrationV2.EventSink.guardedCommitCommand")(
+      function* (input: Parameters<EventSinkV2Shape["commitCommand"]>[0]) {
+        const commit = commitCommandEffect(input);
+        if (!closeoutGuard.enabled) return yield* commit;
+        const closing = input.events.filter(
+          (event) =>
+            event.type === "thread.settled" ||
+            event.type === "thread.archived" ||
+            event.type === "thread.deleted",
+        );
+        if (closing.length === 0) return yield* commit;
+        // Replays return their original receipt even when the ledger now holds a later outcome.
+        if (Option.isSome(yield* commandReceipts.getByCommandId(input.commandId))) {
+          return yield* commit;
+        }
+        const targets: OutcomeLedgerGuard.CloseoutTarget[] = [];
+        for (const event of closing) {
+          const current = yield* projectionStore.getThread(event.threadId);
+          if (current.deletedAt !== null) continue;
+          if (event.type === "thread.settled") {
+            if (
+              (current.settledOverride === "settled" && current.settledAt !== null) ||
+              event.payload.settledOverride !== "settled" ||
+              event.payload.settledAt === null
+            )
+              continue;
+            targets.push({ threadId: event.threadId, action: "settle" });
+          } else if (event.type === "thread.archived") {
+            if (current.archivedAt === null && event.payload.archivedAt !== null) {
+              targets.push({ threadId: event.threadId, action: "archive" });
+            }
+          } else if (event.type === "thread.deleted" && event.payload.deletedAt !== null) {
+            targets.push({ threadId: event.threadId, action: "delete" });
+          }
+        }
+        return yield* closeoutGuard.withGuard(targets, commit);
+      },
+    );
+
     const commitRejectedCommandEffect = Effect.fn(
       "orchestrationV2.EventSink.commitRejectedCommand",
     )(function* (input: Parameters<EventSinkV2Shape["commitRejectedCommand"]>[0]) {
@@ -1338,6 +1396,14 @@ const layerBase: Layer.Layer<
           };
           if (!(yield* commandReceipts.insertIfAbsent(reserved))) {
             return { receipt: yield* existingProjectReceipt(input.commandId), event: undefined };
+          }
+          if (input.event.type === "project.deleted") {
+            const remaining = yield* sql`
+              SELECT 1 FROM orchestration_v2_projection_threads
+              WHERE project_id = ${input.projectId} AND deleted_at IS NULL LIMIT 1
+            `;
+            if (remaining.length > 0)
+              return yield* new EventSinkProjectNotEmptyError({ projectId: input.projectId });
           }
           const event = yield* eventStore.appendProjectEvent(input.event);
           yield* projectStore.apply(event);
@@ -1678,7 +1744,7 @@ const layerBase: Layer.Layer<
           ),
         ),
       commitCommand: (input) =>
-        commitCommandEffect(input).pipe(
+        guardedCommitCommand(input).pipe(
           Effect.mapError(
             (cause) =>
               new EventSinkWriteError({
@@ -1701,9 +1767,10 @@ const layerBase: Layer.Layer<
         ),
       commitProjectCommand: (input) =>
         commitProjectCommandEffect(input).pipe(
-          Effect.mapError(
-            (cause) =>
-              new EventSinkWriteError({ commandId: input.commandId, eventCount: 1, cause }),
+          Effect.mapError((cause) =>
+            isProjectNotEmptyAtCommit(cause)
+              ? cause
+              : new EventSinkWriteError({ commandId: input.commandId, eventCount: 1, cause }),
           ),
         ),
       commitRejectedProjectCommand: (input) =>

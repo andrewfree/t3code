@@ -56,6 +56,7 @@ import {
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 import * as ProviderRuntimeRecovery from "./ProviderRuntimeRecoveryService.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
+import * as OutcomeLedgerGuard from "./OutcomeLedgerGuard.ts";
 
 const driver = ProviderDriverKind.make("codex");
 const codexInstanceId = ProviderInstanceId.make("codex");
@@ -110,6 +111,43 @@ const makeLayer = (options?: {
   );
   return options?.agentScope === undefined ? base : base.pipe(Layer.provide(options.agentScope));
 };
+
+it.effect("stops deferred settlement after a ledger denial instead of keeping a retry armed", () =>
+  Effect.gen(function* () {
+    const sink = yield* EventSink.EventSinkV2;
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const threads = yield* ThreadManagementService.ThreadManagementService;
+    const now = yield* DateTime.now;
+    const threadId = ThreadId.make("deferred-ledger-hold");
+    const thread = makeThread(threadId, now);
+    const run = makeRun(threadId, RunId.make("deferred-ledger-run"), now);
+    yield* sink.write({
+      events: [
+        threadCreatedEvent("deferred-ledger-created", thread),
+        runEvent("deferred-ledger-run", "run.created", run),
+      ],
+    });
+    let attempts = 0;
+    using _dispatch = vi
+      .spyOn(orchestrator, "settleThreadIfUnchanged")
+      .mockImplementation((command) => {
+        attempts += 1;
+        return Effect.fail(
+          new Orchestrator.OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: "thread.settle",
+            cause: new EventSink.EventSinkWriteError({
+              eventCount: 1,
+              cause: new OutcomeLedgerGuard.OutcomeLedgerCloseoutError({ reason: "open" }),
+            }),
+          }),
+        );
+      });
+    yield* threads.settleAfterRun({ projectId: thread.projectId, threadId, runId: run.id });
+    expect(attempts).toBe(1);
+    expect((yield* orchestrator.getThreadProjection(threadId)).thread.settledAt).toBeNull();
+  }).pipe(Effect.provide(makeLayer())),
+);
 
 it("stamps authoritative provenance on commands that create threads or messages", () => {
   const command: OrchestrationV2Command = {
