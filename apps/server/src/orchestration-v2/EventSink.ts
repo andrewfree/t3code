@@ -1397,7 +1397,7 @@ const layerBase: Layer.Layer<
           if (!(yield* commandReceipts.insertIfAbsent(reserved))) {
             return { receipt: yield* existingProjectReceipt(input.commandId), event: undefined };
           }
-          if (input.event.type === "project.deleted") {
+          if (closeoutGuard.enabled && input.event.type === "project.deleted") {
             const remaining = yield* sql`
               SELECT 1 FROM orchestration_v2_projection_threads
               WHERE project_id = ${input.projectId} AND deleted_at IS NULL LIMIT 1

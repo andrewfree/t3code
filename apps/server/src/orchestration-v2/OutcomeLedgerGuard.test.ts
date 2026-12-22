@@ -90,6 +90,61 @@ it.effect("rejects segmented trailing output and immediate stdout EOF before sta
   ),
 );
 
+it.effect("rolls back the deletion and receipt if the guard fails before commit", () =>
+  Effect.gen(function* () {
+    const output = yield* Queue.unbounded<Uint8Array>();
+    yield* Queue.offer(output, allowLine);
+    yield* Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const threadId = ThreadId.make("rollback-on-lost-guard");
+      const commandId = CommandId.make("rollback-delete");
+      const now = yield* DateTime.now;
+      const thread = makeThread(threadId, now);
+      yield* sink.write({ events: [threadCreatedEvent("rollback-create", thread)] });
+      const upsert = receipts.upsert;
+      using write = vi
+        .spyOn(receipts, "upsert")
+        .mockImplementationOnce((receipt) =>
+          upsert(receipt).pipe(
+            Effect.andThen(Queue.offer(output, new TextEncoder().encode("{}\n"))),
+            Effect.andThen(Effect.never),
+          ),
+        );
+      const error = yield* sink
+        .commitCommand({
+          commandId,
+          commandType: "thread.delete",
+          threadId,
+          acceptedAt: now,
+          events: [
+            {
+              id: EventId.make("rollback-delete"),
+              type: "thread.deleted",
+              threadId,
+              occurredAt: now,
+              payload: { ...thread, deletedAt: now },
+            },
+          ],
+          effects: [],
+        })
+        .pipe(Effect.flip);
+      assert.equal(write.mock.calls.length, 1);
+      assert.isTrue(OutcomeLedgerGuard.isCloseoutHeld(error));
+      assert.isNull((yield* projections.getThread(threadId)).deletedAt);
+      assert.isTrue(Option.isNone(yield* receipts.getByCommandId(commandId)));
+    }).pipe(
+      Effect.provide(layerPersistence),
+      Effect.provideService(
+        ChildProcessSpawner.ChildProcessSpawner,
+        protocolSpawner(Stream.fromQueue(output)),
+      ),
+      Effect.provideService(HostProcess.Environment, { T3_OUTCOME_LEDGER_GUARD: process.execPath }),
+    );
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.effect("returns a durable deletion when the guard monitor fails during publication", () =>
   Effect.gen(function* () {
     const output = yield* Queue.unbounded<Uint8Array>();
