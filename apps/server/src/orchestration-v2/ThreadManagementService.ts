@@ -71,6 +71,7 @@ import * as CommandOutputHub from "./CommandOutputHub.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import { providerTurnCapabilities } from "./CommandPolicy.ts";
 import * as Orchestrator from "./Orchestrator.ts";
+import * as OutcomeLedgerGuard from "./OutcomeLedgerGuard.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as HistoryReads from "../diagnostics/HistoryReads.ts";
 import { projectedRowEncodedBytes } from "./threadHistoryPaging.ts";
@@ -1664,7 +1665,12 @@ const make = Effect.gen(function* () {
         Effect.as(true),
         // A notification can start between the projection read and the guarded dispatch.
         Effect.catchTags({
-          OrchestratorDispatchError: () => Effect.succeed(false),
+          OrchestratorDispatchError: (cause) =>
+            OutcomeLedgerGuard.isCloseoutHeld(cause)
+              ? Effect.logInfo("Deferred thread settlement stopped by the outcome ledger guard", {
+                  threadId: input.threadId,
+                }).pipe(Effect.as(true))
+              : Effect.succeed(false),
           OrchestratorCommandPreviouslyRejectedError: () => Effect.succeed(false),
         }),
       );

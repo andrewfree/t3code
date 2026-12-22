@@ -18,6 +18,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { TestClock } from "effect/testing";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 
 import * as ServerConfig from "../config.ts";
 import { OrchestrationEffectRequestV2 } from "../orchestration-v2/EffectOutbox.ts";
@@ -32,6 +33,7 @@ import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecuto
 import { planThreadDeletion } from "../orchestration-v2/ThreadDeletion.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProjectSettingsOverrideSweep from "../provider/ProjectSettingsOverrideSweep.ts";
+import * as GuardFixture from "../../testkit/OutcomeLedgerGuardFixture.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 import * as ProjectEnrichmentService from "./ProjectEnrichmentService.ts";
@@ -83,6 +85,121 @@ const layerDatabase = SqlitePersistence.layerMemory.pipe(
 );
 const decodeEffectRequest = Schema.decodeUnknownEffect(
   Schema.fromJsonString(OrchestrationEffectRequestV2),
+);
+
+it.effect("keeps a project when a new thread arrives after its deletion snapshot", () =>
+  Effect.gen(function* () {
+    const projectId = ProjectId.make("project:late-thread");
+    const original = ThreadId.make("late-thread-original");
+    const added = ThreadId.make("late-thread-added");
+    yield* seedProject(projectId);
+    yield* Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      yield* sink.write({ events: [nativeThreadCreated(projectId, original)] });
+      let inserted = false;
+      const racing = EventSink.EventSinkV2.of({
+        ...sink,
+        commitCommand: (input) =>
+          sink.commitCommand(input).pipe(
+            Effect.tap(() => {
+              if (inserted) return Effect.void;
+              inserted = true;
+              return sink.write({ events: [nativeThreadCreated(projectId, added)] });
+            }),
+          ),
+      });
+      const service = yield* ProjectService.make.pipe(
+        Effect.provideService(EventSink.EventSinkV2, racing),
+      );
+      const input = { projectId, commandId: CommandId.make("late-thread-delete"), force: true };
+      const refused = yield* service.delete(input).pipe(Effect.flip);
+      assert.equal(refused._tag, "ProjectInvalidError");
+      assert.include(refused.message, "Review the remaining threads and retry");
+      assert.isTrue(Option.isSome(yield* service.getById(projectId)));
+      assert.isNotNull((yield* projections.getThread(original)).deletedAt);
+      assert.isNull((yield* projections.getThread(added)).deletedAt);
+      yield* service.delete(input);
+      assert.isTrue(Option.isNone(yield* service.getById(projectId)));
+      assert.isNotNull((yield* projections.getThread(added)).deletedAt);
+    }).pipe(Effect.provide(layerServices));
+  }).pipe(Effect.provide(layerDatabase)),
+);
+
+it.live(
+  "preflights every project thread and preserves partial removal when a ledger hold races in",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* GuardFixture.make;
+      yield* Effect.gen(function* () {
+        const projectId = ProjectId.make("project:ledger-guard");
+        const threadIds = [
+          ThreadId.make("ledger-project-a"),
+          ThreadId.make("ledger-project-b"),
+        ] as const;
+        yield* seedProject(projectId);
+        yield* Effect.gen(function* () {
+          const sink = yield* EventSink.EventSinkV2;
+          const projections = yield* ProjectionStore.ProjectionStoreV2;
+          yield* sink.write({
+            events: threadIds.map((threadId) => nativeThreadCreated(projectId, threadId)),
+          });
+          let removed = 0;
+          const racingSink = EventSink.EventSinkV2.of({
+            ...sink,
+            commitCommand: (input) =>
+              sink.commitCommand(input).pipe(
+                Effect.tap(() => {
+                  removed += 1;
+                  return removed === 1
+                    ? fixture.set({ decision: "hold", reason: "busy" }).pipe(Effect.orDie)
+                    : Effect.void;
+                }),
+              ),
+          });
+          const service = yield* ProjectService.make.pipe(
+            Effect.provideService(EventSink.EventSinkV2, racingSink),
+          );
+          const input = {
+            projectId,
+            commandId: CommandId.make("ledger-project-delete"),
+            force: true,
+          };
+          const sql = yield* SqlClient.SqlClient;
+          const nested = yield* sql.withTransaction(service.delete(input)).pipe(Effect.flip);
+          assert.equal(nested._tag, "ProjectInvalidError");
+          assert.lengthOf(yield* fixture.records, 0);
+          yield* fixture.set({ decision: "hold", holdThreadId: threadIds[1] });
+          const preflight = yield* service.delete(input).pipe(Effect.flip);
+          assert.equal(preflight._tag, "ProjectInvalidError");
+          assert.equal(removed, 0);
+          for (const threadId of threadIds)
+            assert.isNull((yield* projections.getThread(threadId)).deletedAt);
+          const firstCheck = (yield* fixture.records)[0];
+          assert.sameMembers(firstCheck?.request?.targets.map((target) => target.threadId) ?? [], [
+            ...threadIds,
+          ]);
+          yield* fixture.set({ decision: "allow" });
+          const partial = yield* service.delete(input).pipe(Effect.flip);
+          assert.equal(partial._tag, "ProjectInvalidError");
+          assert.include(partial.message, "1 thread(s) were already removed");
+          assert.notMatch(partial.message, /\b(?:undefined|null)\b/);
+          assert.equal(removed, 1);
+          assert.isTrue(Option.isSome(yield* service.getById(projectId)));
+          const remaining = yield* Effect.forEach(threadIds, (id) => projections.getThread(id));
+          assert.equal(remaining.filter((thread) => thread.deletedAt === null).length, 1);
+          yield* fixture.set({ decision: "allow" });
+          yield* service.delete(input);
+          assert.equal(removed, 2);
+          assert.isTrue(Option.isNone(yield* service.getById(projectId)));
+        }).pipe(Effect.provide(layerServices));
+      }).pipe(
+        Effect.provide(layerDatabase),
+        Effect.provideService(HostProcess.Environment, {
+          T3_OUTCOME_LEDGER_GUARD: fixture.executable,
+        }),
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
 const seedProject = Effect.fn("ProjectDeletionTest.seedProject")(function* (projectId: ProjectId) {
