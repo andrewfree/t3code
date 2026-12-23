@@ -1,4 +1,5 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it, vi } from "@effect/vitest";
 import {
   CommandId,
@@ -20,6 +21,7 @@ import {
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { AgentScope } from "@t3tools/shared/AgentScope";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -56,6 +58,7 @@ import {
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 import * as ProviderRuntimeRecovery from "./ProviderRuntimeRecoveryService.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
+import * as GuardFixture from "../../testkit/OutcomeLedgerGuardFixture.ts";
 
 const driver = ProviderDriverKind.make("codex");
 const codexInstanceId = ProviderInstanceId.make("codex");
@@ -110,6 +113,38 @@ const makeLayer = (options?: {
   );
   return options?.agentScope === undefined ? base : base.pipe(Layer.provide(options.agentScope));
 };
+
+it.live("stops deferred settlement after a ledger denial instead of keeping a retry armed", () =>
+  Effect.gen(function* () {
+    const fixture = yield* GuardFixture.make;
+    yield* fixture.set({ decision: "hold", reason: "open" });
+    yield* Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const now = yield* DateTime.now;
+      const threadId = ThreadId.make("deferred-ledger-hold");
+      const thread = makeThread(threadId, now);
+      const run = makeRun(threadId, RunId.make("deferred-ledger-run"), now);
+      yield* sink.write({
+        events: [
+          threadCreatedEvent("deferred-ledger-created", thread),
+          runEvent("deferred-ledger-run", "run.created", run),
+        ],
+      });
+      yield* threads.settleAfterRun({ projectId: thread.projectId, threadId, runId: run.id });
+      const checks = (yield* fixture.records).filter((entry) => entry.phase === "check");
+      expect(checks).toHaveLength(1);
+      expect(checks[0]?.request?.targets).toEqual([{ threadId, action: "settle" }]);
+      expect((yield* orchestrator.getThreadProjection(threadId)).thread.settledAt).toBeNull();
+    }).pipe(
+      Effect.provide(makeLayer()),
+      Effect.provideService(HostProcess.Environment, {
+        T3_OUTCOME_LEDGER_GUARD: fixture.executable,
+      }),
+    );
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
 
 it("stamps authoritative provenance on commands that create threads or messages", () => {
   const command: OrchestrationV2Command = {

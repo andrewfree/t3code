@@ -46,6 +46,12 @@ With `origin` on the mirror, use `src` instead of `gh`. PRs into `main` still me
 - **Sharing:** `vp run dev --share` exposes the web port over Tailscale and prints a pairing URL. Add `--built` to serve `apps/web/dist` via `vp build --watch` (no HMR, faster over slow links). Never set `VITE_HTTP_URL` or `VITE_WS_URL` in dev—Vite proxies `/api` and `/ws` single-origin.
 - **Startup profiling:** `vp run profile:startup` captures the first 20 s of Node processes under `.t3/startup-profiles/<timestamp>`.
 
+### Optional outcome-ledger closeout guard
+
+This fork can check a host-local outcome ledger before settling, archiving or deleting threads. Set `T3_OUTCOME_LEDGER_GUARD` in the server process environment to the absolute path of a trusted executable that supports `closeout guard`. The executable receives the server's configured database path and the affected thread IDs, including cascades. Project removal checks all its threads before deleting the first one and checks each again as it commits. With the variable unset, closeout behavior is unchanged. Archiving a project only hides it from project pickers. It leaves the threads open and does not trigger the guard.
+
+The [guard adapter](../../apps/server/src/orchestration-v2/OutcomeLedgerGuard.ts) defines the versioned JSON-line protocol. An allow reply must retain its ledger locks until T3 closes stdin after the commit or rollback. Missing executables, uncertain session links, malformed replies and handshake timeouts hold the closeout. Automatic settlement skips the action; a deferred self-settle request ends after a hold. Resolve the reported ledger issue, then request settlement or removal again. Imports of historical thread state are handled by the ledger's separate reconciliation sweep.
+
 ### Measure history reads locally
 
 Set `T3CODE_DEBUG_HISTORY_READS=1` in the **server process** environment and restart that server. For a managed service, put the line in `service.env` under its T3 home. Only the exact value `1` enables the probe. Unset it and restart to stop. Existing files remain on disk.
